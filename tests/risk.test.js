@@ -3,7 +3,7 @@ const fs = require("fs")
 const path = require("path")
 const assert = require("assert")
 const src = fs.readFileSync(path.join(__dirname, "..", "Risk.js"), "utf8").replace(".pragma library", "")
-const R = new Function(src + "; return { parseHex, parseColors, contrast, levelColor, derive, readable, snippetParts, diffKind, fits, bySeverity, shortSha }")()
+const R = new Function(src + "; return { parseHex, parseColors, contrast, levelColor, derive, readable, snippetParts, diffKind, fits, bySeverity, shortSha, sourceLink }")()
 
 assert.deepStrictEqual(R.parseHex("#ff0080"), { r: 255, g: 0, b: 128 })
 assert.deepStrictEqual(R.parseHex("#80ff0080"), { r: 255, g: 0, b: 128 })
@@ -50,4 +50,40 @@ assert.strictEqual(R.diffKind("+added"), "+")
 assert.strictEqual(R.diffKind("-gone"), "-")
 assert.strictEqual(R.diffKind("@@ -1 +1 @@"), "@")
 assert.strictEqual(R.bySeverity([{ severity: "high" }, { severity: "info" }, null], "high").length, 1)
+
+// Links to a finding's line at the scanned commit: only https, only known hosts,
+// never from credentials, never with a path that leaves the repository.
+const sha = "0123456789abcdef0123456789abcdef01234567"
+const gh = "https://github.com/PeterVinter/omarchy-keytip"
+assert.strictEqual(R.sourceLink(gh + ".git", sha, "scan.lua", 205), gh + "/blob/" + sha + "/scan.lua#L205")
+assert.strictEqual(R.sourceLink(gh + "/", sha, "a/b c/d.qml", 3), gh + "/blob/" + sha + "/a/b%20c/d.qml#L3")
+assert.strictEqual(R.sourceLink("git@github.com:PeterVinter/omarchy-keytip.git", sha, "x.js", 1), gh + "/blob/" + sha + "/x.js#L1")
+assert.strictEqual(R.sourceLink("ssh://git@github.com/PeterVinter/omarchy-keytip.git", sha, "x.js", 0), gh + "/blob/" + sha + "/x.js")
+assert.strictEqual(R.sourceLink("https://GitHub.com/PeterVinter/omarchy-keytip", sha.toUpperCase(), "x.js", 7), gh + "/blob/" + sha + "/x.js#L7")
+assert.strictEqual(R.sourceLink(gh, sha, "", 0), gh + "/tree/" + sha)
+assert.strictEqual(R.sourceLink("https://gitlab.com/group/sub/repo.git", sha, "a.py", 9), "https://gitlab.com/group/sub/repo/-/blob/" + sha + "/a.py#L9")
+assert.strictEqual(R.sourceLink("https://codeberg.org/me/plug", sha, "a.py", 9), "https://codeberg.org/me/plug/src/commit/" + sha + "/a.py#L9")
+assert.strictEqual(R.sourceLink(gh, sha, "dir/#odd?name.js", 2), gh + "/blob/" + sha + "/dir/%23odd%3Fname.js#L2")
+for (const bad of [
+  ["http://github.com/a/b", sha, "x", 1],                       // not https
+  ["git://github.com/a/b", sha, "x", 1],
+  ["https://token@github.com/a/b", sha, "x", 1],                // credentials
+  ["https://github.com@evil.example/a/b", sha, "x", 1],
+  ["https://github.com.evil.example/a/b", sha, "x", 1],         // look-alike host
+  ["https://evil.example/a/b", sha, "x", 1],                    // host not known
+  ["https://github.com:8443/a/b", sha, "x", 1],
+  ["https://github.com/a", sha, "x", 1],                        // no repository
+  ["https://github.com/a/b/c", sha, "x", 1],                    // too deep for github
+  ["https://github.com/a/../b", sha, "x", 1],
+  ["/home/me/plugin", sha, "x", 1],                             // a local folder
+  ["", sha, "x", 1],
+  [gh, "main", "x", 1],                                         // a branch, not a commit
+  [gh, "", "x", 1],
+  [gh, sha, "../etc/passwd", 1],
+  [gh, sha, "a/../../b", 1],
+  [gh, sha, "/abs/path", 1],
+  [gh, sha, "a//b", 1],
+  [gh, sha, "bad\nname", 1],
+]) assert.strictEqual(R.sourceLink(...bad), "", JSON.stringify(bad))
+
 console.log("risk.test.js: ok")

@@ -210,3 +210,40 @@ function bySeverity(findings, severity) {
     if (list[i] && list[i].severity === severity) out.push(list[i])
   return out
 }
+
+// A link to a finding's line at the scanned commit, or "" when none can be made
+// with confidence. Only https links on the hosts below are produced, from the
+// scan's own URL and commit; the repository's file names are encoded, never
+// trusted. Local folders, other hosts, URLs with credentials and plain http give "".
+var LINK_HOSTS = { "github.com": "github", "gitlab.com": "gitlab", "codeberg.org": "gitea" }
+
+function sourceLink(url, sha, file, line) {
+  var text = String(url || "").trim()
+  var match = text.match(/^https:\/\/([A-Za-z0-9.-]+)\/(.+?)\/*$/)
+    || text.match(/^ssh:\/\/git@([A-Za-z0-9.-]+)\/(.+?)\/*$/)
+    || text.match(/^git@([A-Za-z0-9.-]+):(.+?)\/*$/)
+  if (!match) return ""
+  var host = match[1].toLowerCase()
+  var kind = LINK_HOSTS[host]
+  if (!kind) return ""
+  var segments = match[2].replace(/\.git$/, "").split("/")
+  if (segments.length < 2 || segments.length > (kind === "gitlab" ? 5 : 2)) return ""
+  for (var i = 0; i < segments.length; i++)
+    if (!/^[A-Za-z0-9._-]+$/.test(segments[i]) || segments[i] === "." || segments[i] === "..") return ""
+  var commit = String(sha || "")
+  if (!/^[0-9a-fA-F]{7,64}$/.test(commit)) return ""
+  commit = commit.toLowerCase()
+
+  var base = "https://" + host + "/" + segments.join("/")
+  var path = String(file || "")
+  var tree = kind === "github" ? "/tree/" : (kind === "gitlab" ? "/-/tree/" : "/src/commit/")
+  if (path === "") return base + tree + commit
+
+  var parts = path.split("/")
+  for (var j = 0; j < parts.length; j++)
+    if (parts[j] === "" || parts[j] === "." || parts[j] === ".." || /[\u0000-\u001f\u007f]/.test(parts[j])) return ""
+  var encoded = parts.map(encodeURIComponent).join("/")
+  var blob = kind === "github" ? "/blob/" : (kind === "gitlab" ? "/-/blob/" : "/src/commit/")
+  var number = Math.floor(Number(line))
+  return base + blob + commit + "/" + encoded + (number > 0 ? "#L" + number : "")
+}

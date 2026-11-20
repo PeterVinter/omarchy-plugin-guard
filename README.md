@@ -42,6 +42,16 @@ any of it, and tells you what the plugin would be able to do.
 
 Any high finding makes the verdict danger. Any medium finding makes it caution.
 
+## Understanding a finding
+
+Under each finding:
+
+- **What is this?** unfolds what the rule means, when it is usually harmless and what to check. A match is a
+  reason to read the line, not a verdict: it cannot tell intent.
+- **View in repo** opens the file and line in your browser at the scanned commit, not at `main`. It appears for
+  repositories on github.com, gitlab.com and codeberg.org (https, ssh or `git@` URLs); for anything else the
+  button is left out, because Plugin Guard would rather show no link than a guessed one.
+
 ## Install
 
 ```bash

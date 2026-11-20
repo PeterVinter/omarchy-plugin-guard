@@ -1170,6 +1170,12 @@ Panel {
     property color tint: root.fg
     readonly property var parts: Risk.snippetParts(finding.snippet, finding.matchStart, finding.matchEnd)
     readonly property string where: String(finding.file || "") + (finding.line ? ":" + finding.line : "")
+    // The explanation for this rule, and a link to the line at the scanned
+    // commit. Either is simply absent when it cannot be made with confidence.
+    property bool explaining: false
+    readonly property bool hasHelp: strings.t("rule." + String(finding.rule) + ".what", "") !== ""
+    readonly property string link: root.view === "result"
+      ? Risk.sourceLink(root.result.url, root.result.head, finding.file, finding.line) : ""
 
     spacing: Style.space(4)
     leftPadding: Style.space(10)
@@ -1265,6 +1271,135 @@ Panel {
           font.pixelSize: Style.font.bodySmall
         }
       }
+    }
+
+
+    Row {
+      visible: row.hasHelp || row.link !== ""
+      spacing: Style.space(16)
+
+      LinkText {
+        visible: row.hasHelp
+        text: row.explaining ? strings.t("explain.hide") : strings.t("explain.toggle")
+        onActivated: row.explaining = !row.explaining
+      }
+
+      LinkText {
+        visible: row.link !== ""
+        text: row.finding.file ? strings.t("open.repo") : strings.t("open.repoCommit")
+        tip: strings.t("open.tip")
+        onActivated: if (row.link !== "") Qt.openUrlExternally(row.link)
+      }
+    }
+
+    Rectangle {
+      id: explanation
+      visible: row.explaining && row.hasHelp
+      width: row.width - row.leftPadding - row.rightPadding
+      implicitHeight: explanationBody.implicitHeight + Style.space(20)
+      height: visible ? implicitHeight : 0
+      radius: Style.cornerRadius
+      color: Style.normalFillFor(root.fg, root.accent)
+
+      Rectangle {
+        width: Math.max(2, Style.space(2))
+        height: parent.height
+        color: root.infoColor
+        opacity: 0.8
+      }
+
+      Column {
+        id: explanationBody
+        x: Style.space(12)
+        y: Style.space(10)
+        width: parent.width - Style.space(24)
+        spacing: Style.space(8)
+
+        Repeater {
+          model: ["what", "ok", "check"]
+          Column {
+            required property string modelData
+            width: explanationBody.width
+            spacing: Style.space(2)
+
+            Text {
+              textFormat: Text.PlainText
+              text: strings.t("explain." + parent.modelData)
+              color: root.infoColor
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              font.bold: true
+              font.letterSpacing: 1
+              font.capitalization: Font.AllUppercase
+            }
+            Text {
+              textFormat: Text.PlainText
+              width: parent.width
+              wrapMode: Text.WordWrap
+              text: strings.t("rule." + String(row.finding.rule) + "." + parent.modelData, "")
+              color: root.fg
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+            }
+          }
+        }
+
+        Text {
+          visible: row.finding.demoted === true
+          textFormat: Text.PlainText
+          width: parent.width
+          wrapMode: Text.WordWrap
+          text: strings.t("explain.testFile")
+          color: root.dim
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.bodySmall
+        }
+
+        Text {
+          textFormat: Text.PlainText
+          width: parent.width
+          wrapMode: Text.WordWrap
+          text: strings.t("explain.note")
+          color: root.dim
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.bodySmall
+          font.italic: true
+        }
+      }
+    }
+  }
+
+  // A small text button: underlined on hover or focus, activated by click,
+  // Enter or Space.
+  component LinkText: Item {
+    id: link
+    property string text: ""
+    property string tip: ""
+    signal activated()
+
+    implicitWidth: linkLabel.implicitWidth
+    implicitHeight: linkLabel.implicitHeight + Style.space(4)
+    activeFocusOnTab: true
+    Keys.onReturnPressed: link.activated()
+    Keys.onEnterPressed: link.activated()
+    Keys.onSpacePressed: link.activated()
+
+    Text {
+      id: linkLabel
+      textFormat: Text.PlainText
+      text: link.text
+      color: root.infoColor
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.bodySmall
+      font.underline: linkMouse.containsMouse || link.activeFocus
+    }
+
+    MouseArea {
+      id: linkMouse
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: link.activated()
     }
   }
 

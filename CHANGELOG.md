@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.0
+
+Every finding can now explain itself and point at the code.
+
+- **"What is this?" under each finding.** One click unfolds three short parts for the rule that fired: what it means, when it is usually harmless, and what to check. The texts for all 28 rules live in `i18n/en.json` (`rule.<rule>.what`, `.ok`, `.check`), so they can be translated, and a test fails if a rule has no explanation. They never call anything safe; they end with "a pattern match cannot tell intent, read the line in the repository". A finding that was lowered because it sits in an unreferenced test file says so (the new `demoted` field in the scan result).
+- **"View in repo" under each finding.** It opens the file and line at the scanned commit, not at `main`, so the code you read is the code that was scanned. Links are made only for https on github.com, gitlab.com and codeberg.org, from the scan's own URL and commit: a URL with credentials, plain http, another host, a local folder, a branch name instead of a commit, or a file path that leaves the repository gives no button. File names from the repository are URL-encoded. The link opens with `Qt.openUrlExternally`, so this is the only new thing the panel runs: your default browser opens a public page.
+- Tests: `sourceLink` has 28 cases in `tests/risk.test.js` (the forms of a git URL, encoding, and the rejected ones); `tests/test_scanner.py` checks that every rule has its three texts, that none is too long to read at a glance, that none promises safety, and that a lowered finding is flagged. Checked in the running shell: both buttons under each finding, the unfolded text, and a click on "View in repo" that opened the right file at the right commit.
+
 ## 0.1.8
 
 Fixes the Medium finding from the review of 0.1.7 (`Panel.qml`, `scanner.py`).

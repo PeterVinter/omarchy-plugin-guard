@@ -241,6 +241,50 @@ class TestFiles(unittest.TestCase):
             self.assertFalse(scanner.is_test_path(no), no)
 
 
+class Explanations(unittest.TestCase):
+    """Every rule the scanner can report has its explanation in i18n/en.json."""
+
+    @classmethod
+    def setUpClass(cls):
+        with open(os.path.join(HERE, "..", "i18n", "en.json"), encoding="utf-8") as handle:
+            cls.strings = json.load(handle)
+
+    def test_every_rule_has_what_ok_and_check(self):
+        for rule in scanner.RULE_TITLES:
+            if rule in ("manifest", "inventory"):  # declarations, not findings to explain
+                continue
+            for part in ("what", "ok", "check"):
+                text = self.strings.get(f"rule.{rule}.{part}", "")
+                self.assertTrue(text.strip(), f"rule.{rule}.{part} is missing")
+                self.assertLess(len(text), 320, f"rule.{rule}.{part} is too long to read at a glance")
+
+    def test_no_explanation_for_a_rule_that_does_not_exist(self):
+        known = set(scanner.RULE_TITLES)
+        for key in self.strings:
+            if key.startswith("rule."):
+                self.assertIn(key.split(".")[1], known, key)
+
+    def test_the_explanations_never_promise_safety(self):
+        for key, text in self.strings.items():
+            if key.startswith("rule.") and key.endswith(".check"):
+                self.assertNotRegex(text.lower(), r"\b(is|are) (always )?safe\b", key)
+
+    def test_a_lowered_finding_says_so(self):
+        with tempfile.TemporaryDirectory() as folder:
+            os.makedirs(os.path.join(folder, "test"))
+            with open(os.path.join(folder, "test", "a.test.js"), "w") as handle:
+                handle.write('const f = eval("1 + 1")\n')
+            with open(os.path.join(folder, "Service.qml"), "w") as handle:
+                handle.write("import QtQuick\nItem {}\n")
+            with open(os.path.join(folder, "lib.js"), "w") as handle:
+                handle.write('const g = eval("2")\n')
+            with open(os.path.join(folder, "manifest.json"), "w") as handle:
+                json.dump({"schemaVersion": 1, "id": "t.plugin", "name": "T", "version": "1", "kinds": ["service"], "entryPoints": {}}, handle)
+            result = scanner.scan_tree(folder)
+        flags = {f["file"]: f.get("demoted", False) for f in result["findings"] if f["rule"] == "eval"}
+        self.assertEqual(flags, {"test/a.test.js": True, "lib.js": False})
+
+
 class Urls(unittest.TestCase):
     def test_rejects_helpers_and_options(self):
         for bad in ("", "  ", "ext::sh -c id", "ext::id", "-u", "--upload-pack=x", "fd::3", "foo://host/x", "https://", "not a url", "a\nb"):
