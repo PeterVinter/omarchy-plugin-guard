@@ -104,6 +104,29 @@ class LineRules(unittest.TestCase):
             self.assertIn("sensitive-path", rules(result, "high"), text)
             self.assertNotIn("sensitive-name", rules(result), text)
 
+    def test_defining_a_function_named_eval_is_not_calling_eval(self):
+        for name, text in (("a.py", "class Bridge:\n    def eval(self, code):\n        return code\n"),
+                           ("a.py", "class Bridge:\n    async def exec(self, script):\n        pass\n"),
+                           ("a.js", "function eval(code) { return code }\n"),
+                           ("a.qml", "Item { function eval(code) { return code } }\n"),
+                           ("a.lua", "function load(chunk)\n  return chunk\nend\n"),
+                           ("a.py", "bridge.eval('x')\nself.exec(y)\n")):
+            self.assertNotIn("eval", rules(self.check(name, text)), text)
+
+    def test_a_call_is_still_found_next_to_a_definition(self):
+        for name, text in (("a.py", "def eval(self, c): return eval(c)\n"),
+                           ("a.py", "def run(self):\n    return eval(self.code)\n"),
+                           ("a.py", "def f(): exec(code)\n"),
+                           ("a.js", "function eval(c) { return eval(c) }\n"),
+                           ("a.qml", "Item { function f(c) { return eval(c) } }\n"),
+                           ("a.lua", "local f = load(chunk)\n"),
+                           ("a.lua", "function load(c) return load(c) end\n")):
+            self.assertIn("eval", rules(self.check(name, text), "high"), text)
+
+    def test_a_definition_does_not_hide_a_base64_exec_pair(self):
+        result = self.check("a.py", "import base64\ndef eval(self, c): pass\nexec(base64.b64decode(blob))\n")
+        self.assertIn("eval", rules(result, "high"))
+
     def test_symlink_and_binary(self):
         with tempfile.TemporaryDirectory() as folder:
             os.symlink("/etc/passwd", os.path.join(folder, "link"))

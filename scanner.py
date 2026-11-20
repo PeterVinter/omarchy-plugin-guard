@@ -121,12 +121,15 @@ SUDO_RE = re.compile(r"(?:^|[\s\"'`;|&(=\[,])(sudo|pkexec|doas|su\s+-c?)(?=[\s\"
 SHELL_C_RE = re.compile(r"(?:^|[\s\"'`/;|&(\[=,])" + SHELLS + r"[\"']?\s*,?\s*[\"']?-[a-z]*c\b[\"']?\s*,?\s*(.*)$")
 SHELL_VAR_RE = re.compile(r"(?<!\\)\$(?:[A-Za-z_{(@*0-9])")
 INTERP_RE = re.compile(r"[\"'`]\s*\+|\+\s*[\"'`(\w]|\$\{|%s|\.format\(|\bf[\"']|\.arg\(|\.\.\s*\w|\bjoin\(")
+# Defining a function called eval or exec is not calling it: the name is skipped
+# right after `def ` or `function `. A call elsewhere on the same line still counts.
+NOT_DEFINITION = r"(?<!def )(?<!function )"
 EVAL = {
     "sh": re.compile(r"(?:^|[;&|(`]\s*|\s)eval\s+\S"),
-    "qml": re.compile(r"(?<![\w.])eval\s*\(|\bnew\s+Function\s*\(|(?<![\w.])Function\s*\(\s*[\"'`]"),
-    "py": re.compile(r"(?<![\w.])(?:eval|exec)\s*\(|\b__import__\s*\(|\bcompile\s*\([^)]*[\"']exec[\"']"),
-    "lua": re.compile(r"\bloadstring\s*\(|(?<![\w.])load\s*\(|\bdofile\s*\("),
-    "other": re.compile(r"(?<![\w.])eval[\s(]"),
+    "qml": re.compile(NOT_DEFINITION + r"(?<![\w.])eval\s*\(|\bnew\s+Function\s*\(|(?<![\w.])Function\s*\(\s*[\"'`]"),
+    "py": re.compile(NOT_DEFINITION + r"(?<![\w.])(?:eval|exec)\s*\(|\b__import__\s*\(|\bcompile\s*\([^)]*[\"']exec[\"']"),
+    "lua": re.compile(r"\bloadstring\s*\(|" + NOT_DEFINITION + r"(?<![\w.])load\s*\(|\bdofile\s*\("),
+    "other": re.compile(NOT_DEFINITION + r"(?<![\w.])eval[\s(]"),
 }
 EVAL["js"] = EVAL["qml"]
 DYNAMIC_QML_RE = re.compile(r"\bQt\.createQmlObject\s*\(|\bQt\.createComponent\s*\(\s*(?![\"']|Qt\.resolvedUrl)")
@@ -134,7 +137,7 @@ B64_DECODE_RE = re.compile(
     r"base64\s+(?:-d|--decode|-D|-di)\b|\batob\s*\(|b64decode|decodebytes|fromBase64|openssl\s+(?:enc\s+)?-?base64\s+-d|\bxxd\s+-r"
 )
 EXEC_NEAR_RE = re.compile(
-    r"\|\s*(?:sudo\s+)?" + SHELLS + r"\b|\beval\b|(?<![\w.])exec\s*\(|\bFunction\s*\(|\|\s*python|os\.system|subprocess|"
+    r"\|\s*(?:sudo\s+)?" + SHELLS + r"\b|" + NOT_DEFINITION + r"\beval\b|" + NOT_DEFINITION + r"(?<![\w.])exec\s*\(|\bFunction\s*\(|\|\s*python|os\.system|subprocess|"
     + SHELLS + r"[\"']?\s*,?\s*[\"']?-[a-z]*c\b|execDetached|\bsource\s"
 )
 OBFUSCATION_RE = re.compile(
