@@ -426,6 +426,8 @@ def classify(path, head):
 
 
 TEST_DIRS = {"test", "tests", "__tests__", "spec", "specs"}
+# The rules lowered to medium in a test file nothing refers to.
+DEMOTED_IN_TESTS = {"eval", "write-outside"}
 TEST_NAME_RE = re.compile(r"^test[_.-]|[._-](?:test|spec)\.[\w.]+$")
 
 
@@ -767,14 +769,15 @@ class Scan:
             self.add(MEDIUM, "obfuscation", "", 0, f"{total} files; only the first {MAX_FILES} were scanned", (0, 0), detail="too-many-files")
         return self
 
-    def demote_unreferenced_test_evals(self):
-        """`eval` or `new Function` in a test file that no other file of the plugin
-        names is never run by the plugin: medium, not high. Only this rule, only
-        when the file's name and its folders appear nowhere in the plugin's code
-        (a test file loaded from Service.qml, a Process command or a script keeps
-        its severity). Everything else in a test file is judged as usual."""
+    def demote_unreferenced_test_findings(self):
+        """`eval` (or `new Function`) and a write outside the plugin's folder, in a
+        test file that no other file of the plugin names, are never run by the
+        plugin: medium, not high. Only these two rules, and only when the file's
+        name and its folders appear nowhere in the plugin's code (a test file
+        loaded from Service.qml, a Process command or a script keeps its
+        severity). Everything else in a test file is judged as usual."""
         candidates = [f for f in self.findings
-                      if f["rule"] == "eval" and f["severity"] == HIGH and len(f["file"]) < 200 and is_test_path(f["file"])]
+                      if f["rule"] in DEMOTED_IN_TESTS and f["severity"] == HIGH and len(f["file"]) < 200 and is_test_path(f["file"])]
         if not candidates:
             return
         patterns = {f["file"]: reference_patterns(f["file"]) for f in candidates}
@@ -796,7 +799,7 @@ class Scan:
         for finding in candidates:
             if finding["file"] not in referenced:
                 finding["severity"] = MEDIUM
-                finding["title"] = RULE_TITLES["eval"] + " (in a test file the plugin never references)"
+                finding["title"] = RULE_TITLES[finding["rule"]] + " (in a test file the plugin never references)"
 
     def bump(self, kind):
         self.counts_by_kind[kind] = self.counts_by_kind.get(kind, 0) + 1
@@ -888,7 +891,7 @@ def scan_tree(root):
     scan = Scan(root, plugin_id if re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", plugin_id or "") else "")
     info = manifest_findings(scan, manifest, problem)
     scan.run()
-    scan.demote_unreferenced_test_evals()
+    scan.demote_unreferenced_test_findings()
 
     for entry in sorted(scan.binaries.values(), key=lambda e: e["name"]):
         name = entry["name"]
