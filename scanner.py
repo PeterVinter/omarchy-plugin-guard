@@ -1008,7 +1008,7 @@ class Scan:
         for finding in candidates:
             if finding["file"] not in referenced:
                 finding["severity"] = MEDIUM
-                finding["title"] = RULE_TITLES[finding["rule"]] + " (in a test file the plugin never references)"
+                finding["title"] = RULE_TITLES[finding["rule"]] + " (unused test file)"
                 finding["demoted"] = True
 
     def bump(self, kind):

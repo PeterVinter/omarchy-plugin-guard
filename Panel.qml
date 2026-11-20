@@ -103,6 +103,47 @@ Panel {
 
   readonly property var guide: view === "result" ? Risk.triage(result.findings) : ({ caps: [], first: [], falseAlarms: [] })
 
+  // Scrolls the result list just far enough to show an item that was unfolded
+  // (a finding's explanation): nothing moves when it is already in view. An
+  // item taller than the list is aligned to its top. The unfolded height only
+  // exists after the next layout pass, so the request waits a moment.
+  property var scrollTarget: null
+  property Item resultFlick: null     // the result list, set by the Flickable itself
+  function scrollIntoView(item) {
+    scrollTarget = item
+    scrollTimer.restart()
+  }
+  function revealScrollTarget() {
+    var item = scrollTarget
+    scrollTarget = null
+    if (!item || !item.visible || item.height <= 0 || !resultFlick || !resultFlick.interactive) return
+    var pad = Style.space(10)
+    var top = item.mapToItem(resultFlick.contentItem, 0, 0).y
+    var bottom = top + item.height
+    var viewTop = resultFlick.contentY
+    var viewBottom = viewTop + resultFlick.height
+    if (top >= viewTop && bottom <= viewBottom) return
+    var wanted = top < viewTop ? top - pad : Math.min(bottom + pad - resultFlick.height, top - pad)
+    var limit = Math.max(0, resultFlick.contentHeight - resultFlick.height)
+    scrollAnimation.stop()
+    scrollAnimation.to = Math.max(0, Math.min(limit, wanted))
+    scrollAnimation.start()
+  }
+
+  Timer {
+    id: scrollTimer
+    interval: 40
+    onTriggered: root.revealScrollTarget()
+  }
+
+  NumberAnimation {
+    id: scrollAnimation
+    target: root.resultFlick
+    property: "contentY"
+    duration: Style.duration(180)
+    easing.type: Easing.OutCubic
+  }
+
   function tone(level) {
     if (level === "danger" || level === "high") return dangerColor
     if (level === "caution" || level === "medium") return cautionColor
@@ -624,6 +665,7 @@ Panel {
 
       Flickable {
         id: flick
+        Component.onCompleted: root.resultFlick = flick
         anchors.top: header.bottom
         anchors.topMargin: body.gap
         anchors.left: parent.left
@@ -1188,6 +1230,7 @@ Panel {
     // The explanation for this rule, and a link to the line at the scanned
     // commit. Either is simply absent when it cannot be made with confidence.
     property bool explaining: false
+    onExplainingChanged: if (explaining) root.scrollIntoView(explanation)
     readonly property bool hasHelp: strings.t("rule." + String(finding.rule) + ".what", "") !== ""
     readonly property string link: root.view === "result"
       ? Risk.sourceLink(root.result.url, root.result.head, finding.file, finding.line) : ""
