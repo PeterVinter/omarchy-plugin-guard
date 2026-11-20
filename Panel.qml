@@ -52,6 +52,7 @@ Panel {
   property bool openMedium: false
   property bool openInfo: false
   property bool openDiff: false
+  property bool guideOpen: false       // the "How do I read this?" guide
 
   readonly property string view: phase === "scanning" ? "scanning"
     : (!result ? "empty" : (result.ok ? "result" : "error"))
@@ -99,6 +100,8 @@ Panel {
   readonly property color cautionColor: Risk.levelColor(themeColors, "caution", urgentHex, panelBgHex, hex(fg), 3)
   readonly property color dangerColor: Risk.levelColor(themeColors, "danger", urgentHex, panelBgHex, hex(fg), 3)
   readonly property color infoColor: Risk.readable(hex(accent), panelBgHex, hex(fg), 3)
+
+  readonly property var guide: view === "result" ? Risk.triage(result.findings) : ({ caps: [], first: [], falseAlarms: [] })
 
   function tone(level) {
     if (level === "danger" || level === "high") return dangerColor
@@ -205,6 +208,7 @@ Panel {
       openHigh = c.high > 0
       openMedium = c.high === 0 && c.medium > 0
       openInfo = false
+      guideOpen = false
       openDiff = !!(parsed && parsed.ok && parsed.diff && parsed.diff.ok && !parsed.diff.identical)
       if (parsed && parsed.url && urlText === "") urlText = String(parsed.url)
       if (parsed && parsed.ok && parsed.verified && shaText === "") shaText = String(parsed.verified)
@@ -714,6 +718,17 @@ Panel {
               font.pixelSize: Style.font.bodySmall
               elide: Text.ElideLeft
             }
+          }
+
+          LinkText {
+            visible: root.view === "result"
+            text: root.guideOpen ? strings.t("guide.hide") : strings.t("guide.toggle")
+            onActivated: root.guideOpen = !root.guideOpen
+          }
+
+          ReadingGuide {
+            visible: root.view === "result" && root.guideOpen
+            width: parent.width
           }
 
           Group {
@@ -1365,6 +1380,135 @@ Panel {
           font.pixelSize: Style.font.bodySmall
           font.italic: true
         }
+      }
+    }
+  }
+
+  component GuideLabel: Text {
+    textFormat: Text.PlainText
+    color: root.infoColor
+    font.family: root.fontFamily
+    font.pixelSize: Style.font.caption
+    font.bold: true
+    font.letterSpacing: 1
+    font.capitalization: Font.AllUppercase
+  }
+
+  // A summary of the scan for someone who will not read all of it: what the
+  // plugin can do, the findings to look at first, and the usual false alarms.
+  component ReadingGuide: Rectangle {
+    id: guideBox
+    implicitHeight: guideBody.implicitHeight + Style.space(20)
+    height: visible ? implicitHeight : 0
+    radius: Style.cornerRadius
+    color: Style.normalFillFor(root.fg, root.accent)
+
+    Rectangle {
+      width: Math.max(2, Style.space(2))
+      height: parent.height
+      color: root.heroColor
+      opacity: 0.8
+    }
+
+    Column {
+      id: guideBody
+      x: Style.space(12)
+      y: Style.space(10)
+      width: parent.width - Style.space(24)
+      spacing: Style.space(10)
+
+      Text {
+        textFormat: Text.PlainText
+        width: parent.width
+        wrapMode: Text.WordWrap
+        text: strings.t("guide.verdict." + String(root.verdict), "")
+        color: root.fg
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+        lineHeight: 1.2
+      }
+
+      Column {
+        width: parent.width
+        spacing: Style.space(4)
+
+        GuideLabel { text: strings.t("guide.section.can") }
+
+        Repeater {
+          model: root.guide.caps
+          Text {
+            required property var modelData
+            textFormat: Text.PlainText
+            width: guideBody.width
+            wrapMode: Text.WordWrap
+            text: "•  " + strings.t("guide.cap." + String(modelData.key)) + "  ·  " + String(modelData.count)
+            color: root.fg
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.bodySmall
+          }
+        }
+
+        Text {
+          visible: root.guide.caps.length === 0
+          textFormat: Text.PlainText
+          width: guideBody.width
+          wrapMode: Text.WordWrap
+          text: strings.t("guide.cap.none")
+          color: root.fg
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.bodySmall
+        }
+      }
+
+      Column {
+        visible: root.guide.first.length > 0
+        width: parent.width
+        spacing: Style.space(8)
+
+        GuideLabel { text: strings.t("guide.section.first") }
+
+        Repeater {
+          model: root.guide.first
+          FindingRow {
+            required property var modelData
+            width: guideBody.width
+            finding: modelData
+            tint: modelData.severity === "high" ? root.dangerColor : root.cautionColor
+          }
+        }
+      }
+
+      Column {
+        visible: root.guide.falseAlarms.length > 0
+        width: parent.width
+        spacing: Style.space(4)
+
+        GuideLabel { text: strings.t("guide.section.false") }
+
+        Repeater {
+          model: root.guide.falseAlarms
+          Text {
+            required property string modelData
+            textFormat: Text.PlainText
+            width: guideBody.width
+            wrapMode: Text.WordWrap
+            text: strings.t("guide.fa." + modelData)
+            color: root.fg
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.bodySmall
+          }
+        }
+      }
+
+      Text {
+        textFormat: Text.PlainText
+        width: parent.width
+        wrapMode: Text.WordWrap
+        text: strings.t("guide.note")
+        color: root.dim
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+        font.italic: true
       }
     }
   }

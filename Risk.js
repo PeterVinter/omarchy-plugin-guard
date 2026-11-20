@@ -247,3 +247,85 @@ function sourceLink(url, sha, file, line) {
   var number = Math.floor(Number(line))
   return base + blob + commit + "/" + encoded + (number > 0 ? "#L" + number : "")
 }
+
+// ------------------------------------------------------------ reading guide
+//
+// A plain summary of a scan for someone who is not going to read all of it:
+// what the plugin can do, which findings to look at first, and which findings
+// are often false alarms. Built from the findings alone; nothing here says a
+// plugin is safe.
+
+// Capability -> the rules that show it, most serious first. Info findings and
+// findings lowered for sitting in an unreferenced test file do not count.
+var CAPABILITIES = [
+  ["root", ["privilege-escalation"]],
+  ["secrets", ["sensitive-path"]],
+  ["hidden", ["base64-exec", "obfuscation", "opaque-binary", "dynamic-qml"]],
+  ["persist", ["persistence"]],
+  ["run", ["process-exec", "shell-c", "shell-c-vars", "eval", "pipe-to-shell"]],
+  ["network", ["network-api", "network-tool", "network-url", "raw-socket", "pipe-to-shell"]],
+  ["write", ["write-outside", "file-write"]],
+  ["read", ["path-outside"]]
+]
+
+// Which finding to look at first when a scan has many: the ones that change
+// what the plugin is allowed to do come before the ones that describe it.
+var LOOK_FIRST = [
+  "privilege-escalation", "pipe-to-shell", "base64-exec", "raw-socket", "persistence", "sensitive-path",
+  "eval", "shell-c-vars", "write-outside", "dynamic-qml", "opaque-binary", "obfuscation", "symlink", "submodule",
+  "network-tool", "network-api", "process-exec", "shell-c", "path-outside", "file-write", "network-url", "insecure-transport"
+]
+
+function isTestPath(file) {
+  var f = String(file || "").toLowerCase()
+  return /(^|\/)(tests?|__tests__|specs?)\//.test(f) || /[._-](test|spec)\.[\w.]+$/.test(f) || /(^|\/)test[_.-]/.test(f)
+}
+
+function triage(findings) {
+  var list = findings || []
+  var live = []
+  var testScaffolding = false
+  var names = false
+  for (var i = 0; i < list.length; i++) {
+    var f = list[i]
+    if (!f || f.severity === "info") continue
+    if (f.rule === "sensitive-name") names = true
+    if (f.demoted === true || isTestPath(f.file)) testScaffolding = true
+    if (f.demoted === true) continue
+    live.push(f)
+  }
+
+  var caps = []
+  for (var c = 0; c < CAPABILITIES.length; c++) {
+    var n = 0
+    for (var j = 0; j < live.length; j++)
+      if (CAPABILITIES[c][1].indexOf(live[j].rule) >= 0) n++
+    if (n > 0) caps.push({ key: CAPABILITIES[c][0], count: n })
+  }
+
+  function rank(finding) {
+    var at = LOOK_FIRST.indexOf(finding.rule)
+    return at < 0 ? LOOK_FIRST.length : at
+  }
+  var ordered = live.slice().sort(function(a, b) {
+    var sa = a.severity === "high" ? 0 : 1
+    var sb = b.severity === "high" ? 0 : 1
+    if (sa !== sb) return sa - sb
+    var ra = rank(a), rb = rank(b)
+    if (ra !== rb) return ra - rb
+    return (a.new === true ? 0 : 1) - (b.new === true ? 0 : 1)
+  })
+  var first = []
+  var seen = {}
+  for (var k = 0; k < ordered.length && first.length < 3; k++) {
+    if (seen[ordered[k].rule]) continue
+    seen[ordered[k].rule] = true
+    first.push(ordered[k])
+  }
+
+  var falseAlarms = []
+  if (testScaffolding) falseAlarms.push("tests")
+  if (names) falseAlarms.push("names")
+  return { caps: caps, first: first, falseAlarms: falseAlarms }
+}
+

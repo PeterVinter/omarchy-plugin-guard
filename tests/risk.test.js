@@ -3,7 +3,7 @@ const fs = require("fs")
 const path = require("path")
 const assert = require("assert")
 const src = fs.readFileSync(path.join(__dirname, "..", "Risk.js"), "utf8").replace(".pragma library", "")
-const R = new Function(src + "; return { parseHex, parseColors, contrast, levelColor, derive, readable, snippetParts, diffKind, fits, bySeverity, shortSha, sourceLink }")()
+const R = new Function(src + "; return { parseHex, parseColors, contrast, levelColor, derive, readable, snippetParts, diffKind, fits, bySeverity, shortSha, sourceLink, triage, isTestPath }")()
 
 assert.deepStrictEqual(R.parseHex("#ff0080"), { r: 255, g: 0, b: 128 })
 assert.deepStrictEqual(R.parseHex("#80ff0080"), { r: 255, g: 0, b: 128 })
@@ -85,5 +85,55 @@ for (const bad of [
   [gh, sha, "a//b", 1],
   [gh, sha, "bad\nname", 1],
 ]) assert.strictEqual(R.sourceLink(...bad), "", JSON.stringify(bad))
+
+
+// The reading guide: what a plugin can do, what to look at first, what is often a false alarm.
+const strings = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "i18n", "en.json"), "utf8"))
+const fnd = (rule, severity, file, extra) => Object.assign({ rule, severity, file: file === undefined ? "a.js" : file, line: 1 }, extra || {})
+
+const everything = ["privilege-escalation", "sensitive-path", "base64-exec", "persistence", "process-exec", "network-api", "write-outside", "path-outside"]
+  .map(rule => fnd(rule, "high"))
+const all = R.triage(everything)
+assert.deepStrictEqual(all.caps.map(c => c.key), ["root", "secrets", "hidden", "persist", "run", "network", "write", "read"])
+for (const cap of all.caps) assert.ok(strings["guide.cap." + cap.key], "guide.cap." + cap.key)
+for (const key of ["tests", "names"]) assert.ok(strings["guide.fa." + key], "guide.fa." + key)
+for (const level of ["safe", "caution", "danger"]) assert.ok(strings["guide.verdict." + level], level)
+for (const key of ["toggle", "hide", "note", "section.can", "section.first", "section.false", "cap.none"]) assert.ok(strings["guide." + key], key)
+
+// Nothing notable: no capabilities, nothing to look at, no false alarms.
+assert.deepStrictEqual(R.triage([]), { caps: [], first: [], falseAlarms: [] })
+assert.deepStrictEqual(R.triage([fnd("external-binary", "info"), fnd("network-url", "info", "manifest.json")]), { caps: [], first: [], falseAlarms: [] })
+assert.deepStrictEqual(R.triage(null), { caps: [], first: [], falseAlarms: [] })
+
+// Counts per capability; pipe-to-shell counts as both running and network.
+const counted = R.triage([fnd("network-api", "medium"), fnd("network-tool", "medium"), fnd("process-exec", "medium"), fnd("pipe-to-shell", "high")])
+assert.deepStrictEqual(counted.caps, [{ key: "run", count: 2 }, { key: "network", count: 3 }])
+
+// At most three, the most serious first, one per rule, high before medium.
+const many = [fnd("network-api", "medium"), fnd("eval", "high", "a.js"), fnd("eval", "high", "b.js"), fnd("shell-c-vars", "high"),
+              fnd("privilege-escalation", "high"), fnd("process-exec", "medium")]
+assert.deepStrictEqual(R.triage(many).first.map(f => f.rule), ["privilege-escalation", "eval", "shell-c-vars"])
+assert.deepStrictEqual(R.triage([fnd("process-exec", "medium"), fnd("network-api", "medium")]).first.map(f => f.rule), ["network-api", "process-exec"])
+// Among equals, what a new commit added comes first.
+assert.strictEqual(R.triage([fnd("eval", "high", "old.js"), fnd("eval", "high", "new.js", { new: true })]).first[0].file, "new.js")
+// An unknown rule is ranked last, not dropped.
+assert.deepStrictEqual(R.triage([fnd("brand-new-rule", "medium"), fnd("eval", "high")]).first.map(f => f.rule), ["eval", "brand-new-rule"])
+
+// Findings lowered for being in an unreferenced test file neither count nor lead, but they flag the false alarm.
+const lowered = R.triage([fnd("eval", "medium", "test/a.test.js", { demoted: true }), fnd("network-api", "medium", "Service.qml")])
+assert.deepStrictEqual(lowered.caps, [{ key: "network", count: 1 }])
+assert.deepStrictEqual(lowered.first.map(f => f.rule), ["network-api"])
+assert.deepStrictEqual(lowered.falseAlarms, ["tests"])
+// A test path alone also flags it (a referenced test file keeps its level and still counts).
+assert.deepStrictEqual(R.triage([fnd("eval", "high", "tests/run.js")]).falseAlarms, ["tests"])
+assert.deepStrictEqual(R.triage([fnd("eval", "high", "lib/util.js")]).falseAlarms, [])
+assert.deepStrictEqual(R.triage([fnd("sensitive-name", "medium", "Catalog.js")]).falseAlarms, ["names"])
+assert.deepStrictEqual(R.triage([fnd("sensitive-name", "medium", "tests/a.js"), fnd("eval", "medium", "x.test.js", { demoted: true })]).falseAlarms, ["tests", "names"])
+for (const yes of ["test/a.js", "tests/unit/a.js", "src/__tests__/a.js", "model.test.js", "a_test.py", "test_a.py", "x.spec.ts"]) assert.ok(R.isTestPath(yes), yes)
+for (const no of ["Service.qml", "latest/a.js", "contest.js", "attest.py", "testing.js", ""]) assert.ok(!R.isTestPath(no), no)
+
+// The guide never promises safety: no explanation says a plugin is safe without saying it is no guarantee.
+assert.ok(/not a guarantee/.test(strings["guide.verdict.safe"]))
+assert.ok(!/is safe\b/i.test(strings["guide.verdict.caution"] + strings["guide.verdict.danger"]))
 
 console.log("risk.test.js: ok")

@@ -42,7 +42,19 @@ any of it, and tells you what the plugin would be able to do.
 
 Any high finding makes the verdict danger. Any medium finding makes it caution.
 
-## Understanding a finding
+## Understanding a scan
+
+Two things help you read a result without reading all of it.
+
+**How do I read this?** (under the counts) unfolds a short guide, built from the findings and nothing else:
+
+- what the verdict means (and that Safe is never a guarantee),
+- what the plugin can do: starts programs, talks to the network, writes or reads outside its folder, asks for
+  root, reaches credentials, hides code, installs itself to run later, with a count for each,
+- the three findings to look at first, one per rule and the most serious first (what a new commit added comes
+  first among equals), each with the same two buttons as below,
+- the usual false alarms, shown only when they apply: findings in test folders, and findings that only name a
+  password manager or a keyring.
 
 Under each finding:
 
@@ -51,6 +63,10 @@ Under each finding:
 - **View in repo** opens the file and line in your browser at the scanned commit, not at `main`. It appears for
   repositories on github.com, gitlab.com and codeberg.org (https, ssh or `git@` URLs); for anything else the
   button is left out, because Plugin Guard would rather show no link than a guessed one.
+
+| The reading guide | A finding explained, with a link to the repo |
+|---|---|
+| ![The reading guide](docs/screenshots/12-guide-ristretto.png) | ![A finding explained](docs/screenshots/11-explain-ristretto.png) |
 
 ## Install
 
