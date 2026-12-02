@@ -46,6 +46,7 @@ GIT_TIMEOUT = 180
 MAX_DISK_BYTES = 250_000_000      # everything one scan writes: .git and checkout
 MAX_TREE_BYTES = 120_000_000      # uncompressed size of the files a checkout would write
 MAX_TREE_FILES = 20_000           # entries a checkout would write
+MAX_TREE_ENTRY_BYTES = 8192       # one line of `git ls-tree`: a path plus mode, type, id and size
 MAX_GIT_FILE_BYTES = 150_000_000  # largest single file a git process may write
 GIT_CPU_SECONDS = 120             # CPU time one git process may use
 
@@ -326,10 +327,7 @@ def git_limits():
     resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_GIT_FILE_BYTES, MAX_GIT_FILE_BYTES))
 
 
-def git(args, cwd=None, timeout=GIT_TIMEOUT, check=True, budget_dir=None):
-    """Run git. With budget_dir, git runs in its own process group under CPU and
-    file-size limits, and is killed as soon as budget_dir holds more than
-    MAX_DISK_BYTES, so the budget applies while the repository is written."""
+def git_command_and_env():
     env = dict(os.environ)
     env.update({
         "GIT_TERMINAL_PROMPT": "0",
@@ -339,6 +337,14 @@ def git(args, cwd=None, timeout=GIT_TIMEOUT, check=True, budget_dir=None):
     })
     base = ["git", "-c", "core.hooksPath=/dev/null", "-c", "protocol.ext.allow=never",
             "-c", "core.fsmonitor=false", "-c", "advice.detachedHead=false"]
+    return base, env
+
+
+def git(args, cwd=None, timeout=GIT_TIMEOUT, check=True, budget_dir=None):
+    """Run git. With budget_dir, git runs in its own process group under CPU and
+    file-size limits, and is killed as soon as budget_dir holds more than
+    MAX_DISK_BYTES, so the budget applies while the repository is written."""
+    base, env = git_command_and_env()
     out_file = tempfile.TemporaryFile()
     err_file = tempfile.TemporaryFile()
     try:
@@ -381,21 +387,73 @@ def git(args, cwd=None, timeout=GIT_TIMEOUT, check=True, budget_dir=None):
     return process.returncode, out, err
 
 
-def check_tree_budget(repo):
-    """Before anything is checked out: size up the files the checkout would
-    write, from the tree objects alone, and refuse a tree over the budget."""
-    _, listing, _ = git(["ls-tree", "-r", "-l", "-z", "HEAD"], cwd=repo)
-    files = 0
-    size = 0
-    for entry in listing.split("\0"):
-        if not entry:
-            continue
-        files += 1
-        fields = entry.split("\t", 1)[0].split()
-        if len(fields) >= 4 and fields[3].isdigit():
-            size += int(fields[3])
-        if files > MAX_TREE_FILES or size > MAX_TREE_BYTES:
-            raise GuardError("too-large", f"The repository holds more than {MAX_TREE_FILES} files or {MAX_TREE_BYTES // 1_000_000} MB of files, so it was not checked out")
+def check_tree_budget(repo, ref="HEAD"):
+    """Before anything is checked out: size up the files the checkout of `ref`
+    would write, from the tree objects alone, and refuse a tree over the budget.
+
+    The listing is read as a stream and counted as it arrives. git is killed the
+    moment the file count, the byte total or a single entry passes its limit, so
+    a huge tree is never held in a file or in memory, and git runs under the
+    same CPU and file-size limits and timeout as every other git call."""
+    too_large = GuardError("too-large", f"The repository holds more than {MAX_TREE_FILES} files or {MAX_TREE_BYTES // 1_000_000} MB of files, so it was not checked out")
+    base, env = git_command_and_env()
+    err_file = tempfile.TemporaryFile()
+    try:
+        try:
+            process = subprocess.Popen(base + ["ls-tree", "-r", "-l", "-z", ref],
+                                       cwd=repo, env=env, stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.PIPE, stderr=err_file,
+                                       start_new_session=True, preexec_fn=git_limits)
+        except FileNotFoundError:
+            raise GuardError("git-missing", "git is not installed")
+
+        def stop():
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            process.wait()
+
+        files = 0
+        size = 0
+        pending = b""
+        deadline = time.monotonic() + GIT_TIMEOUT
+        try:
+            while True:
+                if time.monotonic() > deadline:
+                    raise GuardError("git-timeout", f"git ls-tree timed out after {GIT_TIMEOUT}s")
+                chunk = os.read(process.stdout.fileno(), 65536)
+                if not chunk:
+                    break
+                pending += chunk
+                *entries, pending = pending.split(b"\0")
+                if len(pending) > MAX_TREE_ENTRY_BYTES:
+                    raise too_large  # one entry longer than any path git can hold
+                for entry in entries:
+                    files += 1
+                    fields = entry.split(b"\t", 1)[0].split()
+                    if len(fields) >= 4 and fields[3].isdigit():
+                        size += int(fields[3])
+                    if files > MAX_TREE_FILES or size > MAX_TREE_BYTES:
+                        raise too_large
+        except GuardError:
+            stop()
+            raise
+        finally:
+            process.stdout.close()
+        process.wait()
+        try:
+            os.killpg(process.pid, signal.SIGKILL)  # anything git left behind
+        except OSError:
+            pass
+        if process.returncode != 0:
+            if process.returncode in (-signal.SIGXFSZ, -signal.SIGXCPU):
+                raise GuardError("too-large", "git hit its file-size or CPU limit, so the repository was not fetched")
+            err_file.seek(0)
+            lines = err_file.read().decode("utf-8", "replace").strip().splitlines()
+            raise GuardError("git-failed", clean_text(lines[-1] if lines else "git failed", 300))
+    finally:
+        err_file.close()
 
 
 # ------------------------------------------------------------------ scanner
@@ -1064,8 +1122,15 @@ def do_install(scan_id, commit="", assume_yes=False):
 
     stage = os.path.join(base, "install")
     shutil.rmtree(stage, ignore_errors=True)
-    git(["clone", "--quiet", "--no-hardlinks", "--", repo, stage], budget_dir=stage)
-    git(["checkout", "--quiet", "--detach", target], cwd=stage, budget_dir=stage)
+    try:
+        # Same order as a scan: nothing is checked out until the tree of the
+        # commit to install has passed the file and size budget.
+        git(["clone", "--quiet", "--no-checkout", "--no-hardlinks", "--", repo, stage], budget_dir=stage)
+        check_tree_budget(stage, target)
+        git(["checkout", "--quiet", "--detach", target], cwd=stage, budget_dir=stage)
+    except GuardError:
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
     if git(["rev-parse", "HEAD"], cwd=stage)[1].strip() != target:
         raise GuardError("git-failed", "Could not check out the requested commit")
     manifest, problem = read_manifest(stage)

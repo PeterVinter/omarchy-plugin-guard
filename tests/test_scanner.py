@@ -344,12 +344,59 @@ class Budget(unittest.TestCase):
         def spy(args, *rest, **kw):
             seen.append(args[0])
             return real(args, *rest, **kw)
-        with mock.patch.object(scanner, "MAX_TREE_BYTES", 100_000), mock.patch.object(scanner, "git", spy):
+        budget = mock.Mock(wraps=scanner.check_tree_budget)
+        with mock.patch.object(scanner, "MAX_TREE_BYTES", 100_000), mock.patch.object(scanner, "git", spy), \
+                mock.patch.object(scanner, "check_tree_budget", budget):
             with self.assertRaises(scanner.GuardError):
                 scanner.do_scan(self.repo)
         self.assertIn("clone", seen)
-        self.assertIn("ls-tree", seen)
+        budget.assert_called_once()
         self.assertNotIn("checkout", seen)
+
+    def endless_listing(self, script):
+        """Make the tree listing come from a shell script instead of git."""
+        base, env = scanner.git_command_and_env()
+        return mock.patch.object(scanner, "git_command_and_env", lambda: (["sh", "-c", script, "sh"], env))
+
+    def test_an_endless_tree_listing_is_stopped_while_it_streams(self):
+        # Never ends and never holds more than a chunk: only counting as it arrives can stop it.
+        script = 'while :; do printf "100644 blob 0123456789abcdef 1\\tfile\\0"; done'
+        started = time.monotonic()
+        with self.endless_listing(script):
+            with self.assertRaises(scanner.GuardError) as caught:
+                scanner.check_tree_budget(self.repo)
+        self.assertEqual(caught.exception.code, "too-large")
+        self.assertLess(time.monotonic() - started, 20)
+
+    def test_one_endless_entry_is_stopped(self):
+        script = 'while :; do printf "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"; done'
+        started = time.monotonic()
+        with self.endless_listing(script):
+            with self.assertRaises(scanner.GuardError) as caught:
+                scanner.check_tree_budget(self.repo)
+        self.assertEqual(caught.exception.code, "too-large")
+        self.assertLess(time.monotonic() - started, 20)
+
+    def test_the_listing_is_not_written_to_a_temporary_file(self):
+        with mock.patch.object(tempfile, "TemporaryFile", wraps=tempfile.TemporaryFile) as spy:
+            scanner.check_tree_budget(self.repo)
+        # Only the small file for git's error text; the listing itself goes through a pipe.
+        self.assertEqual(spy.call_count, 1)
+
+    def test_install_checks_the_tree_budget_before_it_checks_anything_out(self):
+        result = scanner.do_scan(self.repo)
+        seen = []
+        real = scanner.git
+        def spy(args, *rest, **kw):
+            seen.append(args[0])
+            return real(args, *rest, **kw)
+        with mock.patch.object(scanner, "MAX_TREE_BYTES", 100_000), mock.patch.object(scanner, "git", spy):
+            with self.assertRaises(scanner.GuardError) as caught:
+                scanner.do_install(result["id"], assume_yes=True)
+        self.assertEqual(caught.exception.code, "too-large")
+        self.assertIn("clone", seen)
+        self.assertNotIn("checkout", seen)
+        self.assertFalse(os.path.exists(os.path.join(result["dir"], "..", "install")))
 
     def test_git_is_killed_while_it_writes_past_the_disk_budget(self):
         folder = os.path.join(self.tmp.name, "stream")

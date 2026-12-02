@@ -154,8 +154,10 @@ This is a pattern scan, not a sandbox and not a proof. "Safe" means nothing know
   process group with a CPU-time and a file-size limit, and is killed as soon as the scan's folder
   holds more than 250 MB or the time limit is reached. The repository is cloned without a
   checkout, and the checkout starts only if the tree holds at most 20,000 files and 120 MB (read
-  from the tree objects, before any file is written). A larger repository is refused with
-  "too large", not scanned partly.
+  from the tree objects, before any file is written). The tree listing is counted as it streams
+  in and git is stopped at the limit, so the listing is never held in a file or in memory.
+  Installing uses the same order: the commit to install is checked against the budget before its
+  checkout. A larger repository is refused with "too large", not scanned partly.
 
 ## Files
 
