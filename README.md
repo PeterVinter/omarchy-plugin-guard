@@ -143,7 +143,7 @@ This is a pattern scan, not a sandbox and not a proof. "Safe" means nothing know
   as a medium "writes files" at most.
 - Documentation and image files are not scanned, since they are not executed.
 - Comments are skipped, so commented-out code is not reported.
-- `eval` in a test file that nothing in the plugin refers to is reported as medium, not high. A file counts as referred to when its name or the path of a folder above it appears in the plugin's code (not in a comment). This is a heuristic: a reference built at run time (`"te" + "st/x.js"`) is not seen, so the verdict can be one level lower than the code deserves. Every other rule treats test files like any other file.
+- `eval` and writes outside the plugin's folder in a test file that nothing in the plugin refers to are reported as medium, not high. A file counts as referred to when its name or the path of a folder above it appears in the plugin's code (not in a comment), so a `tools/check.py` that runs `tests/` keeps them high. This is a heuristic: a reference built at run time (`"te" + "st/x.js"`) is not seen, so the verdict can be one level lower than the code deserves. Every other rule treats test files like any other file.
 - Ordinary plugins get medium findings. A weather widget does talk to the network. Read the
   list and decide.
 - The verified commit is trusted because you say so. It is diffed against HEAD, not scanned
@@ -154,8 +154,10 @@ This is a pattern scan, not a sandbox and not a proof. "Safe" means nothing know
   process group with a CPU-time and a file-size limit, and is killed as soon as the scan's folder
   holds more than 250 MB or the time limit is reached. The repository is cloned without a
   checkout, and the checkout starts only if the tree holds at most 20,000 files and 120 MB (read
-  from the tree objects, before any file is written). A larger repository is refused with
-  "too large", not scanned partly.
+  from the tree objects, before any file is written). The tree listing is counted as it streams
+  in and git is stopped at the limit, so the listing is never held in a file or in memory.
+  Installing uses the same order: the commit to install is checked against the budget before its
+  checkout. A larger repository is refused with "too large", not scanned partly.
 
 ## Files
 

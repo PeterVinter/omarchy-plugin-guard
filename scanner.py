@@ -46,6 +46,7 @@ GIT_TIMEOUT = 180
 MAX_DISK_BYTES = 250_000_000      # everything one scan writes: .git and checkout
 MAX_TREE_BYTES = 120_000_000      # uncompressed size of the files a checkout would write
 MAX_TREE_FILES = 20_000           # entries a checkout would write
+MAX_TREE_ENTRY_BYTES = 8192       # one line of `git ls-tree`: a path plus mode, type, id and size
 MAX_GIT_FILE_BYTES = 150_000_000  # largest single file a git process may write
 GIT_CPU_SECONDS = 120             # CPU time one git process may use
 
@@ -121,12 +122,15 @@ SUDO_RE = re.compile(r"(?:^|[\s\"'`;|&(=\[,])(sudo|pkexec|doas|su\s+-c?)(?=[\s\"
 SHELL_C_RE = re.compile(r"(?:^|[\s\"'`/;|&(\[=,])" + SHELLS + r"[\"']?\s*,?\s*[\"']?-[a-z]*c\b[\"']?\s*,?\s*(.*)$")
 SHELL_VAR_RE = re.compile(r"(?<!\\)\$(?:[A-Za-z_{(@*0-9])")
 INTERP_RE = re.compile(r"[\"'`]\s*\+|\+\s*[\"'`(\w]|\$\{|%s|\.format\(|\bf[\"']|\.arg\(|\.\.\s*\w|\bjoin\(")
+# Defining a function called eval or exec is not calling it: the name is skipped
+# right after `def ` or `function `. A call elsewhere on the same line still counts.
+NOT_DEFINITION = r"(?<!def )(?<!function )"
 EVAL = {
     "sh": re.compile(r"(?:^|[;&|(`]\s*|\s)eval\s+\S"),
-    "qml": re.compile(r"(?<![\w.])eval\s*\(|\bnew\s+Function\s*\(|(?<![\w.])Function\s*\(\s*[\"'`]"),
-    "py": re.compile(r"(?<![\w.])(?:eval|exec)\s*\(|\b__import__\s*\(|\bcompile\s*\([^)]*[\"']exec[\"']"),
-    "lua": re.compile(r"\bloadstring\s*\(|(?<![\w.])load\s*\(|\bdofile\s*\("),
-    "other": re.compile(r"(?<![\w.])eval[\s(]"),
+    "qml": re.compile(NOT_DEFINITION + r"(?<![\w.])eval\s*\(|\bnew\s+Function\s*\(|(?<![\w.])Function\s*\(\s*[\"'`]"),
+    "py": re.compile(NOT_DEFINITION + r"(?<![\w.])(?:eval|exec)\s*\(|\b__import__\s*\(|\bcompile\s*\([^)]*[\"']exec[\"']"),
+    "lua": re.compile(r"\bloadstring\s*\(|" + NOT_DEFINITION + r"(?<![\w.])load\s*\(|\bdofile\s*\("),
+    "other": re.compile(NOT_DEFINITION + r"(?<![\w.])eval[\s(]"),
 }
 EVAL["js"] = EVAL["qml"]
 DYNAMIC_QML_RE = re.compile(r"\bQt\.createQmlObject\s*\(|\bQt\.createComponent\s*\(\s*(?![\"']|Qt\.resolvedUrl)")
@@ -134,7 +138,7 @@ B64_DECODE_RE = re.compile(
     r"base64\s+(?:-d|--decode|-D|-di)\b|\batob\s*\(|b64decode|decodebytes|fromBase64|openssl\s+(?:enc\s+)?-?base64\s+-d|\bxxd\s+-r"
 )
 EXEC_NEAR_RE = re.compile(
-    r"\|\s*(?:sudo\s+)?" + SHELLS + r"\b|\beval\b|(?<![\w.])exec\s*\(|\bFunction\s*\(|\|\s*python|os\.system|subprocess|"
+    r"\|\s*(?:sudo\s+)?" + SHELLS + r"\b|" + NOT_DEFINITION + r"\beval\b|" + NOT_DEFINITION + r"(?<![\w.])exec\s*\(|\bFunction\s*\(|\|\s*python|os\.system|subprocess|"
     + SHELLS + r"[\"']?\s*,?\s*[\"']?-[a-z]*c\b|execDetached|\bsource\s"
 )
 OBFUSCATION_RE = re.compile(
@@ -323,10 +327,7 @@ def git_limits():
     resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_GIT_FILE_BYTES, MAX_GIT_FILE_BYTES))
 
 
-def git(args, cwd=None, timeout=GIT_TIMEOUT, check=True, budget_dir=None):
-    """Run git. With budget_dir, git runs in its own process group under CPU and
-    file-size limits, and is killed as soon as budget_dir holds more than
-    MAX_DISK_BYTES, so the budget applies while the repository is written."""
+def git_command_and_env():
     env = dict(os.environ)
     env.update({
         "GIT_TERMINAL_PROMPT": "0",
@@ -336,6 +337,14 @@ def git(args, cwd=None, timeout=GIT_TIMEOUT, check=True, budget_dir=None):
     })
     base = ["git", "-c", "core.hooksPath=/dev/null", "-c", "protocol.ext.allow=never",
             "-c", "core.fsmonitor=false", "-c", "advice.detachedHead=false"]
+    return base, env
+
+
+def git(args, cwd=None, timeout=GIT_TIMEOUT, check=True, budget_dir=None):
+    """Run git. With budget_dir, git runs in its own process group under CPU and
+    file-size limits, and is killed as soon as budget_dir holds more than
+    MAX_DISK_BYTES, so the budget applies while the repository is written."""
+    base, env = git_command_and_env()
     out_file = tempfile.TemporaryFile()
     err_file = tempfile.TemporaryFile()
     try:
@@ -378,21 +387,73 @@ def git(args, cwd=None, timeout=GIT_TIMEOUT, check=True, budget_dir=None):
     return process.returncode, out, err
 
 
-def check_tree_budget(repo):
-    """Before anything is checked out: size up the files the checkout would
-    write, from the tree objects alone, and refuse a tree over the budget."""
-    _, listing, _ = git(["ls-tree", "-r", "-l", "-z", "HEAD"], cwd=repo)
-    files = 0
-    size = 0
-    for entry in listing.split("\0"):
-        if not entry:
-            continue
-        files += 1
-        fields = entry.split("\t", 1)[0].split()
-        if len(fields) >= 4 and fields[3].isdigit():
-            size += int(fields[3])
-        if files > MAX_TREE_FILES or size > MAX_TREE_BYTES:
-            raise GuardError("too-large", f"The repository holds more than {MAX_TREE_FILES} files or {MAX_TREE_BYTES // 1_000_000} MB of files, so it was not checked out")
+def check_tree_budget(repo, ref="HEAD"):
+    """Before anything is checked out: size up the files the checkout of `ref`
+    would write, from the tree objects alone, and refuse a tree over the budget.
+
+    The listing is read as a stream and counted as it arrives. git is killed the
+    moment the file count, the byte total or a single entry passes its limit, so
+    a huge tree is never held in a file or in memory, and git runs under the
+    same CPU and file-size limits and timeout as every other git call."""
+    too_large = GuardError("too-large", f"The repository holds more than {MAX_TREE_FILES} files or {MAX_TREE_BYTES // 1_000_000} MB of files, so it was not checked out")
+    base, env = git_command_and_env()
+    err_file = tempfile.TemporaryFile()
+    try:
+        try:
+            process = subprocess.Popen(base + ["ls-tree", "-r", "-l", "-z", ref],
+                                       cwd=repo, env=env, stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.PIPE, stderr=err_file,
+                                       start_new_session=True, preexec_fn=git_limits)
+        except FileNotFoundError:
+            raise GuardError("git-missing", "git is not installed")
+
+        def stop():
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            process.wait()
+
+        files = 0
+        size = 0
+        pending = b""
+        deadline = time.monotonic() + GIT_TIMEOUT
+        try:
+            while True:
+                if time.monotonic() > deadline:
+                    raise GuardError("git-timeout", f"git ls-tree timed out after {GIT_TIMEOUT}s")
+                chunk = os.read(process.stdout.fileno(), 65536)
+                if not chunk:
+                    break
+                pending += chunk
+                *entries, pending = pending.split(b"\0")
+                if len(pending) > MAX_TREE_ENTRY_BYTES:
+                    raise too_large  # one entry longer than any path git can hold
+                for entry in entries:
+                    files += 1
+                    fields = entry.split(b"\t", 1)[0].split()
+                    if len(fields) >= 4 and fields[3].isdigit():
+                        size += int(fields[3])
+                    if files > MAX_TREE_FILES or size > MAX_TREE_BYTES:
+                        raise too_large
+        except GuardError:
+            stop()
+            raise
+        finally:
+            process.stdout.close()
+        process.wait()
+        try:
+            os.killpg(process.pid, signal.SIGKILL)  # anything git left behind
+        except OSError:
+            pass
+        if process.returncode != 0:
+            if process.returncode in (-signal.SIGXFSZ, -signal.SIGXCPU):
+                raise GuardError("too-large", "git hit its file-size or CPU limit, so the repository was not fetched")
+            err_file.seek(0)
+            lines = err_file.read().decode("utf-8", "replace").strip().splitlines()
+            raise GuardError("git-failed", clean_text(lines[-1] if lines else "git failed", 300))
+    finally:
+        err_file.close()
 
 
 # ------------------------------------------------------------------ scanner
@@ -423,6 +484,8 @@ def classify(path, head):
 
 
 TEST_DIRS = {"test", "tests", "__tests__", "spec", "specs"}
+# The rules lowered to medium in a test file nothing refers to.
+DEMOTED_IN_TESTS = {"eval", "write-outside"}
 TEST_NAME_RE = re.compile(r"^test[_.-]|[._-](?:test|spec)\.[\w.]+$")
 
 
@@ -764,14 +827,15 @@ class Scan:
             self.add(MEDIUM, "obfuscation", "", 0, f"{total} files; only the first {MAX_FILES} were scanned", (0, 0), detail="too-many-files")
         return self
 
-    def demote_unreferenced_test_evals(self):
-        """`eval` or `new Function` in a test file that no other file of the plugin
-        names is never run by the plugin: medium, not high. Only this rule, only
-        when the file's name and its folders appear nowhere in the plugin's code
-        (a test file loaded from Service.qml, a Process command or a script keeps
-        its severity). Everything else in a test file is judged as usual."""
+    def demote_unreferenced_test_findings(self):
+        """`eval` (or `new Function`) and a write outside the plugin's folder, in a
+        test file that no other file of the plugin names, are never run by the
+        plugin: medium, not high. Only these two rules, and only when the file's
+        name and its folders appear nowhere in the plugin's code (a test file
+        loaded from Service.qml, a Process command or a script keeps its
+        severity). Everything else in a test file is judged as usual."""
         candidates = [f for f in self.findings
-                      if f["rule"] == "eval" and f["severity"] == HIGH and len(f["file"]) < 200 and is_test_path(f["file"])]
+                      if f["rule"] in DEMOTED_IN_TESTS and f["severity"] == HIGH and len(f["file"]) < 200 and is_test_path(f["file"])]
         if not candidates:
             return
         patterns = {f["file"]: reference_patterns(f["file"]) for f in candidates}
@@ -793,7 +857,7 @@ class Scan:
         for finding in candidates:
             if finding["file"] not in referenced:
                 finding["severity"] = MEDIUM
-                finding["title"] = RULE_TITLES["eval"] + " (in a test file the plugin never references)"
+                finding["title"] = RULE_TITLES[finding["rule"]] + " (in a test file the plugin never references)"
 
     def bump(self, kind):
         self.counts_by_kind[kind] = self.counts_by_kind.get(kind, 0) + 1
@@ -885,7 +949,7 @@ def scan_tree(root):
     scan = Scan(root, plugin_id if re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", plugin_id or "") else "")
     info = manifest_findings(scan, manifest, problem)
     scan.run()
-    scan.demote_unreferenced_test_evals()
+    scan.demote_unreferenced_test_findings()
 
     for entry in sorted(scan.binaries.values(), key=lambda e: e["name"]):
         name = entry["name"]
@@ -1058,8 +1122,15 @@ def do_install(scan_id, commit="", assume_yes=False):
 
     stage = os.path.join(base, "install")
     shutil.rmtree(stage, ignore_errors=True)
-    git(["clone", "--quiet", "--no-hardlinks", "--", repo, stage], budget_dir=stage)
-    git(["checkout", "--quiet", "--detach", target], cwd=stage, budget_dir=stage)
+    try:
+        # Same order as a scan: nothing is checked out until the tree of the
+        # commit to install has passed the file and size budget.
+        git(["clone", "--quiet", "--no-checkout", "--no-hardlinks", "--", repo, stage], budget_dir=stage)
+        check_tree_budget(stage, target)
+        git(["checkout", "--quiet", "--detach", target], cwd=stage, budget_dir=stage)
+    except GuardError:
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
     if git(["rev-parse", "HEAD"], cwd=stage)[1].strip() != target:
         raise GuardError("git-failed", "Could not check out the requested commit")
     manifest, problem = read_manifest(stage)
