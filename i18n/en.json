@@ -56,6 +56,7 @@
   "install.done": "Installed %1 at %2",
   "install.next": "Enable it with: omarchy plugin enable %1",
   "install.failed": "Install failed",
+  "install.changed": "The scan changed while you were deciding. Nothing was installed. Check the new result and choose again.",
   "tooltip.idle": "Plugin Guard: no plugin scanned yet",
   "tooltip.scanning": "Plugin Guard: scanning",
   "tooltip.result": "Plugin Guard: %1 (%2)",

@@ -98,7 +98,7 @@ plugin-guard scan https://github.com/user/plugin.git
 plugin-guard scan https://github.com/user/plugin.git --verified <sha>   # adds the diff
 plugin-guard scan <url> --json
 plugin-guard install <scan-id>                  # the scanned HEAD, asks you to type yes
-plugin-guard install <scan-id> --commit <sha>   # the verified commit
+plugin-guard install <scan-id> --commit <sha>   # the verified commit (the full SHA)
 plugin-guard last                               # the last result again
 plugin-guard clean                              # delete the copies in /tmp
 ```
@@ -158,6 +158,17 @@ This is a pattern scan, not a sandbox and not a proof. "Safe" means nothing know
   in and git is stopped at the limit, so the listing is never held in a file or in memory.
   Installing uses the same order: the commit to install is checked against the budget before its
   checkout. A larger repository is refused with "too large", not scanned partly.
+- Every git call, and the call to `omarchy plugin add`, has one wall-clock limit (180 s) that covers
+  the reading of its output and the wait for it to exit. Reads wait on the pipe for at most the time
+  left, output goes to temporary files where it does not need to be streamed, and on the limit the
+  whole process group is killed, so a git that stalls without writing, closes its output and hangs,
+  or leaves a child holding the pipe cannot outlive it.
+- An install belongs to what you were shown. Every scan gets a fresh token, and the panel installs
+  only the exact commit on screen together with that token. If the same repository is scanned again
+  before you confirm (here, in a second panel or on the command line), the install is refused with
+  "scanned again" and nothing is installed. A scan and an install of the same repository also take
+  turns (a lock in `~/.local/state/plugin-guard/locks/`), and the scan is checked again after the
+  question is answered, before anything is installed.
 
 ## Files
 

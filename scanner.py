@@ -7,7 +7,7 @@ loaded. The only network access is `git clone` / `git fetch`.
 
     scanner.py scan <git-url> [--verified SHA] [--json]
     scanner.py scan-dir <folder> [--json]
-    scanner.py install <scan-id> [--commit SHA] [--yes] [--json]
+    scanner.py install <scan-id> [--commit SHA] [--token TOKEN] [--yes] [--json]
     scanner.py last [--json]
     scanner.py clean
 
@@ -17,10 +17,14 @@ possible one, so a "safe" verdict means "nothing known was found".
 
 import argparse
 import hashlib
+import contextlib
+import fcntl
 import json
 import os
 import re
 import resource
+import secrets
+import select
 import shutil
 import stat
 import signal
@@ -29,7 +33,7 @@ import sys
 import tempfile
 import time
 
-VERSION = "0.1.4"
+VERSION = "0.1.5"
 
 HIGH, MEDIUM, INFO = "high", "medium", "info"
 SEVERITY_ORDER = {HIGH: 0, MEDIUM: 1, INFO: 2}
@@ -42,6 +46,8 @@ MAX_DIFF_LINES = 3000
 MAX_DIFF_BYTES = 8_000_000        # read from `git diff` at most this much; the rest is cut
 MAX_NUMSTAT_BYTES = 2_000_000     # same for the per-file list of `git diff --numstat`
 GIT_TIMEOUT = 180
+KILL_WAIT = 5                     # seconds to wait for a killed process group to be reaped
+LOCK_WAIT = 20                    # seconds a scan or install waits for another one on the same repository
 # Budget for fetching and checking out untrusted repository content. Every git
 # call that writes it runs under these, so a large repository is stopped while
 # it is being written, not after.
@@ -252,6 +258,31 @@ def work_root():
     return root
 
 
+@contextlib.contextmanager
+def scan_lock(scan_id):
+    """One scan or install at a time per repository. A scan replaces the clone and
+    scan.json of its scan id, so an install must never run against, or between,
+    two of them. Waits up to LOCK_WAIT seconds, then says it is busy."""
+    # The lock files live in the state folder, not in /tmp/plugin-guard: `clean`
+    # empties that, and a lock file deleted while held would let a second run in.
+    locks = os.path.join(state_dir(), "locks")
+    os.makedirs(locks, mode=0o700, exist_ok=True)
+    fd = os.open(os.path.join(locks, scan_id + ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        deadline = time.monotonic() + LOCK_WAIT
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() > deadline:
+                    raise GuardError("busy", "Another scan or install of this repository is still running. Try again in a moment.")
+                time.sleep(0.1)
+        yield
+    finally:
+        os.close(fd)
+
+
 def progress(stage):
     print(f"stage:{stage}", file=sys.stderr, flush=True)
 
@@ -342,129 +373,92 @@ def git_command_and_env():
     return base, env
 
 
-def git(args, cwd=None, timeout=GIT_TIMEOUT, check=True, budget_dir=None):
-    """Run git. With budget_dir, git runs in its own process group under CPU and
-    file-size limits, and is killed as soon as budget_dir holds more than
-    MAX_DISK_BYTES, so the budget applies while the repository is written."""
-    base, env = git_command_and_env()
+def kill_group(process):
+    """Kill the process group and reap it, without ever waiting for ever: a process
+    that cannot be reaped (it sits in an uninterruptible state) is given up on
+    after KILL_WAIT seconds instead of blocking the scan past its limit."""
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except OSError:
+        pass
+    try:
+        process.wait(timeout=KILL_WAIT)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def wait_until(process, deadline, timed_out):
+    """Wait for the process to exit, but not past the wall-clock deadline."""
+    while process.poll() is None:
+        if time.monotonic() > deadline:
+            raise timed_out
+        time.sleep(0.05)
+
+
+def run_limited(args, cwd=None, timeout=None, name="command", budget_dir=None, limits=False):
+    """Run a program in its own process group under a wall-clock deadline that
+    covers the whole run, and return (returncode, stdout, stderr). Output goes to
+    unnamed temporary files, not pipes, so a stalled child, or a grandchild that
+    keeps a pipe open, cannot block the reading. On the deadline (or when
+    budget_dir holds more than MAX_DISK_BYTES) the whole group is killed. The
+    timeout is read when called (default GIT_TIMEOUT)."""
+    timeout = GIT_TIMEOUT if timeout is None else timeout
+    base, env = git_command_and_env() if args and args[0] == "git" else (None, dict(os.environ))
     out_file = tempfile.TemporaryFile()
     err_file = tempfile.TemporaryFile()
     try:
         try:
-            process = subprocess.Popen(base + args, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+            process = subprocess.Popen((base + args[1:]) if base else args, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                        stdout=out_file, stderr=err_file,
-                                       start_new_session=True, preexec_fn=git_limits if budget_dir else None)
+                                       start_new_session=True, preexec_fn=git_limits if limits else None)
         except FileNotFoundError:
-            raise GuardError("git-missing", "git is not installed")
+            raise GuardError("git-missing" if base else "command-missing", f"{args[0]} is not installed")
         deadline = time.monotonic() + timeout
         stopped = None
         while process.poll() is None:
             if time.monotonic() > deadline:
-                stopped = GuardError("git-timeout", f"git {args[0]} timed out after {timeout}s")
+                stopped = GuardError("git-timeout" if base else "timeout", f"{name} timed out after {timeout}s")
             elif budget_dir and disk_usage(budget_dir) > MAX_DISK_BYTES:
                 stopped = GuardError("too-large", f"The repository is larger than {MAX_DISK_BYTES // 1_000_000} MB, so it was not fetched")
             if stopped:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except OSError:
-                    pass
-                process.wait()
+                kill_group(process)
                 raise stopped
             time.sleep(0.1)
         try:
-            os.killpg(process.pid, signal.SIGKILL)  # anything git left behind
+            os.killpg(process.pid, signal.SIGKILL)  # anything it left behind
         except OSError:
             pass
         out_file.seek(0)
         err_file.seek(0)
-        out = out_file.read().decode("utf-8", "replace")
-        err = err_file.read().decode("utf-8", "replace")
+        return process.returncode, out_file.read().decode("utf-8", "replace"), err_file.read().decode("utf-8", "replace")
     finally:
         out_file.close()
         err_file.close()
-    if check and process.returncode != 0:
-        if process.returncode in (-signal.SIGXFSZ, -signal.SIGXCPU):
+
+
+def git(args, cwd=None, timeout=None, check=True, budget_dir=None):
+    """Run git. With budget_dir, git runs under CPU and file-size limits, and is
+    killed as soon as budget_dir holds more than MAX_DISK_BYTES, so the budget
+    applies while the repository is written. Every call has a wall-clock
+    deadline."""
+    code, out, err = run_limited(["git"] + args, cwd=cwd, timeout=timeout, name=f"git {args[0]}",
+                                 budget_dir=budget_dir, limits=bool(budget_dir))
+    if check and code != 0:
+        if code in (-signal.SIGXFSZ, -signal.SIGXCPU):
             raise GuardError("too-large", "git hit its file-size or CPU limit, so the repository was not fetched")
         raise GuardError("git-failed", clean_text(err.strip().splitlines()[-1] if err.strip() else "git failed", 300))
-    return process.returncode, out, err
+    return code, out, err
 
 
-def check_tree_budget(repo, ref="HEAD"):
-    """Before anything is checked out: size up the files the checkout of `ref`
-    would write, from the tree objects alone, and refuse a tree over the budget.
-
-    The listing is read as a stream and counted as it arrives. git is killed the
-    moment the file count, the byte total or a single entry passes its limit, so
-    a huge tree is never held in a file or in memory, and git runs under the
-    same CPU and file-size limits and timeout as every other git call."""
-    too_large = GuardError("too-large", f"The repository holds more than {MAX_TREE_FILES} files or {MAX_TREE_BYTES // 1_000_000} MB of files, so it was not checked out")
-    base, env = git_command_and_env()
-    err_file = tempfile.TemporaryFile()
-    try:
-        try:
-            process = subprocess.Popen(base + ["ls-tree", "-r", "-l", "-z", ref],
-                                       cwd=repo, env=env, stdin=subprocess.DEVNULL,
-                                       stdout=subprocess.PIPE, stderr=err_file,
-                                       start_new_session=True, preexec_fn=git_limits)
-        except FileNotFoundError:
-            raise GuardError("git-missing", "git is not installed")
-
-        def stop():
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except OSError:
-                pass
-            process.wait()
-
-        files = 0
-        size = 0
-        pending = b""
-        deadline = time.monotonic() + GIT_TIMEOUT
-        try:
-            while True:
-                if time.monotonic() > deadline:
-                    raise GuardError("git-timeout", f"git ls-tree timed out after {GIT_TIMEOUT}s")
-                chunk = os.read(process.stdout.fileno(), 65536)
-                if not chunk:
-                    break
-                pending += chunk
-                *entries, pending = pending.split(b"\0")
-                if len(pending) > MAX_TREE_ENTRY_BYTES:
-                    raise too_large  # one entry longer than any path git can hold
-                for entry in entries:
-                    files += 1
-                    fields = entry.split(b"\t", 1)[0].split()
-                    if len(fields) >= 4 and fields[3].isdigit():
-                        size += int(fields[3])
-                    if files > MAX_TREE_FILES or size > MAX_TREE_BYTES:
-                        raise too_large
-        except GuardError:
-            stop()
-            raise
-        finally:
-            process.stdout.close()
-        process.wait()
-        try:
-            os.killpg(process.pid, signal.SIGKILL)  # anything git left behind
-        except OSError:
-            pass
-        if process.returncode != 0:
-            if process.returncode in (-signal.SIGXFSZ, -signal.SIGXCPU):
-                raise GuardError("too-large", "git hit its file-size or CPU limit, so the repository was not fetched")
-            err_file.seek(0)
-            lines = err_file.read().decode("utf-8", "replace").strip().splitlines()
-            raise GuardError("git-failed", clean_text(lines[-1] if lines else "git failed", 300))
-    finally:
-        err_file.close()
-
-
-def git_read_capped(args, cwd, max_bytes, sep=b"\n"):
-    """Run git and read its output from a pipe, at most max_bytes of it. When
-    the output is longer, git is killed (it runs under the same CPU and file-size
-    limits and timeout as every other git call) and the part read so far is
-    returned with cut=True, cut back to its last complete line (or record, ending
-    in `sep`), so the
-    whole output is never held in a file or in memory. Returns (bytes, cut)."""
+def git_stream(args, cwd, on_data, timeout=None):
+    """Run git and feed its stdout, as it arrives, to on_data(chunk), which
+    returns True to stop reading (git is then killed and the output is cut).
+    git runs under the same CPU and file-size limits as every other call, and
+    one wall-clock deadline covers reading AND waiting: reads wait on the pipe
+    with select, never longer than the time left, so a git that stalls without
+    writing, or that closes its output and then hangs, is killed on time.
+    Returns True when the output was cut."""
+    timeout = GIT_TIMEOUT if timeout is None else timeout
     base, env = git_command_and_env()
     err_file = tempfile.TemporaryFile()
     try:
@@ -474,38 +468,34 @@ def git_read_capped(args, cwd, max_bytes, sep=b"\n"):
                                        start_new_session=True, preexec_fn=git_limits)
         except FileNotFoundError:
             raise GuardError("git-missing", "git is not installed")
-
-        def stop():
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except OSError:
-                pass
-            process.wait()
-
-        chunks, total, cut = [], 0, False
-        deadline = time.monotonic() + GIT_TIMEOUT
+        timed_out = GuardError("git-timeout", f"git {args[0]} timed out after {timeout}s")
+        deadline = time.monotonic() + timeout
+        fd = process.stdout.fileno()
+        cut = False
         try:
             while True:
-                if time.monotonic() > deadline:
-                    raise GuardError("git-timeout", f"git {args[0]} timed out after {GIT_TIMEOUT}s")
-                chunk = os.read(process.stdout.fileno(), 65536)
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise timed_out
+                ready, _, _ = select.select([fd], [], [], min(left, 1.0))
+                if not ready:
+                    continue
+                chunk = os.read(fd, 65536)
                 if not chunk:
                     break
-                if total + len(chunk) > max_bytes:
-                    chunks.append(chunk[:max_bytes - total])
+                if on_data(chunk):
                     cut = True
                     break
-                chunks.append(chunk)
-                total += len(chunk)
-        except GuardError:
-            stop()
+            if not cut:
+                wait_until(process, deadline, timed_out)
+        except BaseException:
+            kill_group(process)
             raise
         finally:
             process.stdout.close()
         if cut:
-            stop()
+            kill_group(process)
         else:
-            process.wait()
             try:
                 os.killpg(process.pid, signal.SIGKILL)  # anything git left behind
             except OSError:
@@ -516,8 +506,56 @@ def git_read_capped(args, cwd, max_bytes, sep=b"\n"):
                 err_file.seek(0)
                 lines = err_file.read().decode("utf-8", "replace").strip().splitlines()
                 raise GuardError("git-failed", clean_text(lines[-1] if lines else "git failed", 300))
+        return cut
     finally:
         err_file.close()
+
+
+def check_tree_budget(repo, ref="HEAD"):
+    """Refuse a repository whose tree is too large, before anything is checked out.
+
+    The listing is read as a stream and counted as it arrives. git is killed the
+    moment the file count, the byte total or a single entry passes its limit, so
+    a huge tree is never held in a file or in memory, and git runs under the
+    same CPU and file-size limits and wall-clock deadline as every other git call."""
+    too_large = GuardError("too-large", f"The repository holds more than {MAX_TREE_FILES} files or {MAX_TREE_BYTES // 1_000_000} MB of files, so it was not checked out")
+    state = {"files": 0, "size": 0, "pending": b""}
+
+    def count(chunk):
+        state["pending"] += chunk
+        *entries, state["pending"] = state["pending"].split(b"\0")
+        if len(state["pending"]) > MAX_TREE_ENTRY_BYTES:
+            raise too_large  # one entry longer than any path git can hold
+        for entry in entries:
+            state["files"] += 1
+            fields = entry.split(b"\t", 1)[0].split()
+            if len(fields) >= 4 and fields[3].isdigit():
+                state["size"] += int(fields[3])
+            if state["files"] > MAX_TREE_FILES or state["size"] > MAX_TREE_BYTES:
+                raise too_large
+        return False
+
+    git_stream(["ls-tree", "-r", "-l", "-z", ref], repo, count)
+
+
+def git_read_capped(args, cwd, max_bytes, sep=b"\n"):
+    """Run git and read its output from a pipe, at most max_bytes of it. When
+    the output is longer, git is killed and the part read so far is returned with
+    cut=True, cut back to its last complete line (or record, ending in `sep`), so
+    the whole output is never held in a file or in memory. The wall-clock
+    deadline of git_stream covers the reading and the wait. Returns (bytes, cut)."""
+    chunks = []
+    total = [0]
+
+    def take(chunk):
+        if total[0] + len(chunk) > max_bytes:
+            chunks.append(chunk[:max_bytes - total[0]])
+            return True
+        chunks.append(chunk)
+        total[0] += len(chunk)
+        return False
+
+    cut = git_stream(args, cwd, take)
     data = b"".join(chunks)
     if cut:
         data = data[:data.rfind(sep) + len(sep)] if sep in data else b""
@@ -1134,6 +1172,11 @@ def do_scan(url, verified=""):
     if verified and not re.match(r"^[0-9a-fA-F]{7,64}$", verified):
         raise GuardError("invalid-sha", "The verified commit must be a hex SHA of 7 to 64 characters")
     scan_id = scan_id_for(url)
+    with scan_lock(scan_id):
+        return scan_locked(url, verified, scan_id)
+
+
+def scan_locked(url, verified, scan_id):
     base = os.path.join(work_root(), scan_id)
     shutil.rmtree(base, ignore_errors=True)
     os.makedirs(base, mode=0o700)
@@ -1171,8 +1214,9 @@ def do_scan(url, verified=""):
         "ok": True, "version": VERSION, "id": scan_id, "url": url, "dir": repo,
         "head": head, "headSubject": clean_text(subject, 120), "headDate": clean_text(date, 40),
         "scannedAt": int(time.time()), "verified": diff["sha"] if diff and diff.get("ok") else "", "diff": diff,
+        "token": secrets.token_hex(8),  # names this very scan; an install must present it
     })
-    write_json_atomic(os.path.join(base, "scan.json"), {k: result[k] for k in ("id", "url", "head", "verified", "pluginId", "verdict")})
+    write_json_atomic(os.path.join(base, "scan.json"), {k: result[k] for k in ("id", "url", "head", "verified", "pluginId", "verdict", "token")})
     return result
 
 
@@ -1185,44 +1229,71 @@ def do_scan_dir(folder):
     return result
 
 
-def do_install(scan_id, commit="", assume_yes=False):
-    if not re.match(r"^[a-z0-9._-]+$", scan_id or ""):
-        raise GuardError("not-found", "Unknown scan id")
-    base = os.path.join(work_root(), scan_id)
+def read_scan_meta(scan_id):
     try:
-        with open(os.path.join(base, "scan.json"), encoding="utf-8") as handle:
-            meta = json.load(handle)
+        with open(os.path.join(work_root(), scan_id, "scan.json"), encoding="utf-8") as handle:
+            return json.load(handle)
     except (OSError, ValueError):
         raise GuardError("not-found", "That scan is gone from /tmp. Scan the URL again first.")
-    repo = os.path.join(base, "repo")
-    target = (commit or meta["head"]).lower()
+
+
+def check_scan_current(meta, token, target, repo):
+    """The scan on disk must be the very one the caller looked at, and still the
+    one `target` was taken from."""
+    if token and token != meta.get("token"):
+        raise GuardError("scan-replaced", "This repository was scanned again after the result you are looking at. Scan it again before installing.")
     if target not in (meta["head"], meta.get("verified") or ""):
         raise GuardError("not-scanned", "Only the scanned HEAD or the verified commit of this scan can be installed")
     if git(["rev-parse", "HEAD"], cwd=repo)[1].strip() != meta["head"]:
         raise GuardError("tampered", "The scanned clone changed after the scan. Scan again.")
 
+
+def do_install(scan_id, commit="", assume_yes=False, token=""):
+    """Install a scanned commit.
+
+    `commit` and `token` bind the install to what the caller was shown: the
+    exact commit, and the exact scan (the token is made fresh by every scan).
+    Without a commit the scanned HEAD is meant; without a token, whichever scan
+    is on disk (the command line, where a person types the id). Everything that
+    reads or replaces the scan runs under the repository's lock, and the lock is
+    given up only for the interactive question, after which the scan is checked
+    again."""
+    if not re.match(r"^[a-z0-9._-]+$", scan_id or ""):
+        raise GuardError("not-found", "Unknown scan id")
+    commit = (commit or "").lower()
+    if commit and not re.match(r"^[0-9a-f]{40,64}$", commit):
+        raise GuardError("invalid-sha", "The commit to install must be a full hex SHA")
+    base = os.path.join(work_root(), scan_id)
+    repo = os.path.join(base, "repo")
     stage = os.path.join(base, "install")
-    shutil.rmtree(stage, ignore_errors=True)
-    try:
-        # Same order as a scan: nothing is checked out until the tree of the
-        # commit to install has passed the file and size budget.
-        git(["clone", "--quiet", "--no-checkout", "--no-hardlinks", "--", repo, stage], budget_dir=stage)
-        check_tree_budget(stage, target)
-        git(["checkout", "--quiet", "--detach", target], cwd=stage, budget_dir=stage)
-    except GuardError:
+
+    with scan_lock(scan_id):
+        meta = read_scan_meta(scan_id)
+        target = commit or meta["head"]
+        check_scan_current(meta, token, target, repo)
+        scan_token = meta.get("token", "")
+
         shutil.rmtree(stage, ignore_errors=True)
-        raise
-    if git(["rev-parse", "HEAD"], cwd=stage)[1].strip() != target:
-        raise GuardError("git-failed", "Could not check out the requested commit")
-    manifest, problem = read_manifest(stage)
-    if manifest is None:
-        raise GuardError("not-a-plugin", problem)
-    plugin_id = str(manifest.get("id", ""))
-    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", plugin_id) or ".." in plugin_id:
-        raise GuardError("not-a-plugin", "The manifest has no valid plugin id")
-    plugins = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config"), "omarchy", "plugins")
-    if os.path.lexists(os.path.join(plugins, plugin_id)):
-        raise GuardError("already-installed", f"{plugin_id} is already installed. Remove it first with: omarchy plugin remove {plugin_id}")
+        try:
+            # Same order as a scan: nothing is checked out until the tree of the
+            # commit to install has passed the file and size budget.
+            git(["clone", "--quiet", "--no-checkout", "--no-hardlinks", "--", repo, stage], budget_dir=stage)
+            check_tree_budget(stage, target)
+            git(["checkout", "--quiet", "--detach", target], cwd=stage, budget_dir=stage)
+        except GuardError:
+            shutil.rmtree(stage, ignore_errors=True)
+            raise
+        if git(["rev-parse", "HEAD"], cwd=stage)[1].strip() != target:
+            raise GuardError("git-failed", "Could not check out the requested commit")
+        manifest, problem = read_manifest(stage)
+        if manifest is None:
+            raise GuardError("not-a-plugin", problem)
+        plugin_id = str(manifest.get("id", ""))
+        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", plugin_id) or ".." in plugin_id:
+            raise GuardError("not-a-plugin", "The manifest has no valid plugin id")
+        plugins = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config"), "omarchy", "plugins")
+        if os.path.lexists(os.path.join(plugins, plugin_id)):
+            raise GuardError("already-installed", f"{plugin_id} is already installed. Remove it first with: omarchy plugin remove {plugin_id}")
 
     if not assume_yes:
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
@@ -1232,18 +1303,28 @@ def do_install(scan_id, commit="", assume_yes=False):
         if input("Type 'yes' to install: ").strip().lower() != "yes":
             raise GuardError("cancelled", "Cancelled, nothing was installed")
 
-    progress("installing")
-    adder = shutil.which("omarchy-plugin-add")
-    if not adder:
-        raise GuardError("omarchy-missing", "omarchy-plugin-add was not found")
-    done = subprocess.run([adder, stage, "--yes"], capture_output=True, stdin=subprocess.DEVNULL, timeout=GIT_TIMEOUT)
-    if done.returncode != 0:
-        lines = (done.stderr.decode("utf-8", "replace").strip() or done.stdout.decode("utf-8", "replace").strip()).splitlines()
-        raise GuardError("install-failed", clean_text(lines[-1] if lines else "omarchy plugin add failed", 300))
-    installed = os.path.join(plugins, plugin_id)
-    # Point the checkout back at the real repository instead of /tmp.
-    git(["remote", "set-url", "origin", meta["url"]], cwd=installed, check=False)
-    shutil.rmtree(stage, ignore_errors=True)
+    with scan_lock(scan_id):
+        # Nothing may have changed while the question was open (or while we waited
+        # for the lock): the same scan, and the staged copy still at the commit.
+        meta = read_scan_meta(scan_id)
+        if meta.get("token", "") != scan_token:
+            raise GuardError("scan-replaced", "This repository was scanned again while the question was open. Scan it again before installing.")
+        check_scan_current(meta, scan_token, target, repo)
+        if not os.path.isdir(stage) or git(["rev-parse", "HEAD"], cwd=stage)[1].strip() != target:
+            raise GuardError("tampered", "The staged copy changed after it was checked out. Scan again.")
+
+        progress("installing")
+        adder = shutil.which("omarchy-plugin-add")
+        if not adder:
+            raise GuardError("omarchy-missing", "omarchy-plugin-add was not found")
+        code, out, err = run_limited([adder, stage, "--yes"], name="omarchy plugin add")
+        if code != 0:
+            lines = (err.strip() or out.strip()).splitlines()
+            raise GuardError("install-failed", clean_text(lines[-1] if lines else "omarchy plugin add failed", 300))
+        installed = os.path.join(plugins, plugin_id)
+        # Point the checkout back at the real repository instead of /tmp.
+        git(["remote", "set-url", "origin", meta["url"]], cwd=installed, check=False)
+        shutil.rmtree(stage, ignore_errors=True)
 
     reviewed_path = os.path.join(state_dir(), "reviewed.json")
     try:
@@ -1253,7 +1334,7 @@ def do_install(scan_id, commit="", assume_yes=False):
         reviewed = {}
     reviewed[plugin_id] = {"url": meta["url"], "commit": target, "verdict": meta.get("verdict", ""), "installedAt": int(time.time())}
     write_json_atomic(reviewed_path, reviewed)
-    return {"ok": True, "pluginId": plugin_id, "commit": target, "path": installed,
+    return {"ok": True, "pluginId": plugin_id, "commit": target, "path": installed, "scanToken": scan_token,
             "next": f"omarchy plugin enable {plugin_id}"}
 
 
@@ -1333,6 +1414,7 @@ def main(argv=None):
     p = sub.add_parser("install", help="install a scanned commit with omarchy plugin add")
     p.add_argument("scan_id")
     p.add_argument("--commit", default="", metavar="SHA")
+    p.add_argument("--token", default="", metavar="TOKEN", help="the scan the caller was shown (the panel passes it)")
     p.add_argument("--yes", action="store_true", help="skip the interactive confirmation")
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("last", help="show the last scan result")
@@ -1363,11 +1445,11 @@ def main(argv=None):
                 if os.path.isdir(base):
                     code, out, _ = git(["rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}"], cwd=base, check=False)
                     commit = out.strip() if code == 0 else commit
-            result = do_install(args.scan_id, commit, args.yes)
+            result = do_install(args.scan_id, commit, args.yes, args.token)
             try:  # let the panel show that this scan has been installed
                 with open(last_path, encoding="utf-8") as handle:
                     last = json.load(handle)
-                if last.get("id") == args.scan_id:
+                if last.get("id") == args.scan_id and last.get("token") == result["scanToken"]:
                     last["installed"] = {"pluginId": result["pluginId"], "commit": result["commit"], "at": int(time.time())}
                     write_json_atomic(last_path, last)
             except (OSError, ValueError):
