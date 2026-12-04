@@ -260,7 +260,7 @@ Panel {
     }
     var command = ["python3", "-I", scannerPath, "install", "--json", "--yes",
                    "--commit", confirmCommit, "--token", confirmToken,
-                   "--expect-id", confirmPluginId, "--expect-version", confirmPluginVersion]
+                   "--expect-id=" + confirmPluginId, "--expect-version=" + confirmPluginVersion]
     command.push("--", confirmId)
     stage = "installing"
     phase = "installing"
