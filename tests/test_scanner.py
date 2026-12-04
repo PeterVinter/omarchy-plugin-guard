@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -568,6 +569,9 @@ class Deadlines(unittest.TestCase):
         self.assertEqual((data, cut), (b"a\n", True))
 
 
+EXPECT = {"expect_id": "fixture.bound", "expect_version": "1.0.0"}
+
+
 class Install(unittest.TestCase):
     """An install belongs to the commit and the scan the person was shown."""
 
@@ -616,6 +620,9 @@ mkdir -p "$XDG_CONFIG_HOME/omarchy/plugins" && cp -a "$1" "$XDG_CONFIG_HOME/omar
         return os.path.lexists(os.path.join(self.tmp.name, "config", "omarchy", "plugins", "fixture.bound"))
 
     def refused(self, code, *args, **kw):
+        if len(args) >= 4:  # a token binds the install to a scan, and then says what it expects
+            for key, value in EXPECT.items():
+                kw.setdefault(key, value)
         with self.assertRaises(scanner.GuardError) as caught:
             scanner.do_install(*args, **kw)
         self.assertEqual(caught.exception.code, code)
@@ -642,7 +649,7 @@ mkdir -p "$XDG_CONFIG_HOME/omarchy/plugins" && cp -a "$1" "$XDG_CONFIG_HOME/omar
         first = scanner.do_scan(self.repo)
         self.commit("two")
         second = scanner.do_scan(self.repo)
-        result = scanner.do_install(second["id"], second["head"], True, second["token"])
+        result = scanner.do_install(second["id"], second["head"], True, second["token"], **EXPECT)
         self.assertEqual(result["commit"], second["head"])
         self.assertTrue(self.installed())
         with open(os.path.join(result["path"], "notes.txt")) as handle:
@@ -680,7 +687,7 @@ mkdir -p "$XDG_CONFIG_HOME/omarchy/plugins" && cp -a "$1" "$XDG_CONFIG_HOME/omar
                     scanner.do_scan(self.repo)
                 self.assertEqual(caught.exception.code, "busy")
                 with self.assertRaises(scanner.GuardError) as caught:
-                    scanner.do_install(result["id"], result["head"], True, result["token"])
+                    scanner.do_install(result["id"], result["head"], True, result["token"], **EXPECT)
                 self.assertEqual(caught.exception.code, "busy")
             self.assertLess(time.monotonic() - started, 6)
         scanner.do_scan(self.repo)  # free again
@@ -692,7 +699,7 @@ mkdir -p "$XDG_CONFIG_HOME/omarchy/plugins" && cp -a "$1" "$XDG_CONFIG_HOME/omar
         started = time.monotonic()
         with mock.patch.object(scanner, "GIT_TIMEOUT", 2):
             with self.assertRaises(scanner.GuardError) as caught:
-                scanner.do_install(result["id"], result["head"], True, result["token"])
+                scanner.do_install(result["id"], result["head"], True, result["token"], **EXPECT)
         self.assertEqual(caught.exception.code, "timeout")
         self.assertLess(time.monotonic() - started, 12)
         time.sleep(4)
@@ -702,6 +709,98 @@ mkdir -p "$XDG_CONFIG_HOME/omarchy/plugins" && cp -a "$1" "$XDG_CONFIG_HOME/omar
         self.adder("#!/bin/sh\necho nope >&2\nexit 3\n")
         result = scanner.do_scan(self.repo)
         self.refused("install-failed", result["id"], result["head"], True, result["token"])
+
+
+    # ---- the plugin the person is shown is the plugin of the commit installed
+
+    def manifest(self, plugin_id, version="1.0.0", **extra):
+        with open(os.path.join(self.repo, "manifest.json"), "w") as handle:
+            json.dump({"schemaVersion": 1, "id": plugin_id, "name": plugin_id, "version": version, **extra}, handle)
+        return self.commit(f"{plugin_id} {version}")
+
+    def two_plugins(self):
+        """The verified commit is fixture.bound 1.0.0, HEAD is fixture.other 2.0.0."""
+        verified = self.git("rev-parse", "HEAD")
+        self.manifest("fixture.other", "2.0.0")
+        return verified, scanner.do_scan(self.repo, verified)
+
+    def present(self, plugin_id):
+        return os.path.lexists(os.path.join(self.tmp.name, "config", "omarchy", "plugins", plugin_id))
+
+    def test_the_scan_says_who_each_commit_is(self):
+        verified, result = self.two_plugins()
+        self.assertEqual(result["headPlugin"], {"id": "fixture.other", "name": "fixture.other", "version": "2.0.0"})
+        self.assertEqual(result["verifiedPlugin"], {"id": "fixture.bound", "name": "Bound", "version": "1.0.0"})
+        self.assertEqual(result["verifiedPluginProblem"], "")
+
+    def test_the_verified_commit_installs_the_plugin_it_declares(self):
+        verified, result = self.two_plugins()
+        done = scanner.do_install(result["id"], verified, True, result["token"], expect_id="fixture.bound", expect_version="1.0.0")
+        self.assertEqual(done["pluginId"], "fixture.bound")
+        self.assertTrue(self.present("fixture.bound"))
+        self.assertFalse(self.present("fixture.other"))
+
+    def test_a_commit_that_holds_another_plugin_than_the_one_shown_is_refused(self):
+        verified, result = self.two_plugins()
+        # The verified commit, but the question named HEAD's plugin (the bug the review found).
+        self.refused("plugin-changed", result["id"], verified, True, result["token"], expect_id="fixture.other", expect_version="2.0.0")
+        # HEAD, but the question named the verified commit's plugin.
+        self.refused("plugin-changed", result["id"], result["head"], True, result["token"], expect_id="fixture.bound", expect_version="1.0.0")
+        # The right plugin, the wrong version.
+        self.refused("plugin-changed", result["id"], verified, True, result["token"], expect_id="fixture.bound", expect_version="9.9.9")
+        self.assertFalse(self.present("fixture.bound") or self.present("fixture.other"))
+        self.assertFalse(os.path.exists(os.path.join(os.environ["PLUGIN_GUARD_TMP"], result["id"], "install")))
+
+    def test_a_bound_install_must_say_which_plugin_it_expects(self):
+        result = scanner.do_scan(self.repo)
+        self.refused("invalid-request", result["id"], result["head"], True, result["token"], expect_id=None, expect_version=None)
+
+    def test_a_verified_commit_without_a_readable_manifest_is_unknown_not_guessed(self):
+        os.remove(os.path.join(self.repo, "manifest.json"))
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "no manifest")
+        no_manifest = self.git("rev-parse", "HEAD")
+        self.manifest("fixture.bound")
+        result = scanner.do_scan(self.repo, no_manifest)
+        self.assertEqual(result["verifiedPlugin"], {})
+        self.assertTrue(result["verifiedPluginProblem"])
+        self.assertEqual(result["headPlugin"]["id"], "fixture.bound")
+
+    def test_an_oversized_manifest_is_cut_not_read_whole(self):
+        self.manifest("fixture.bound", description="x" * (scanner.MAX_MANIFEST_BYTES * 2))
+        big = self.git("rev-parse", "HEAD")
+        self.manifest("fixture.bound", "2.0.0")
+        result = scanner.do_scan(self.repo, big)
+        self.assertEqual(result["verifiedPlugin"], {})
+        self.assertIn("too large", result["verifiedPluginProblem"])
+
+    def test_what_was_installed_is_checked_against_what_was_checked(self):
+        result = scanner.do_scan(self.repo)
+        # An installer that leaves another plugin id in the folder.
+        self.adder("""#!/bin/sh
+mkdir -p "$XDG_CONFIG_HOME/omarchy/plugins" && cp -a "$1" "$XDG_CONFIG_HOME/omarchy/plugins/fixture.bound"
+sed -i 's/fixture.bound/fixture.swapped/' "$XDG_CONFIG_HOME/omarchy/plugins/fixture.bound/manifest.json"
+""")
+        with self.assertRaises(scanner.GuardError) as caught:
+            scanner.do_install(result["id"], result["head"], True, result["token"], **EXPECT)
+        self.assertEqual(caught.exception.code, "install-mismatch")
+        self.assertIn("fixture.swapped", caught.exception.message)
+        # An installer that leaves the folder at another commit.
+        shutil.rmtree(os.path.join(self.tmp.name, "config", "omarchy", "plugins", "fixture.bound"))
+        self.adder("""#!/bin/sh
+mkdir -p "$XDG_CONFIG_HOME/omarchy/plugins" && cp -a "$1" "$XDG_CONFIG_HOME/omarchy/plugins/fixture.bound"
+git -C "$XDG_CONFIG_HOME/omarchy/plugins/fixture.bound" -c user.name=t -c user.email=t@t commit -q --allow-empty -m other
+""")
+        with self.assertRaises(scanner.GuardError) as caught:
+            scanner.do_install(result["id"], result["head"], True, result["token"], **EXPECT)
+        self.assertEqual(caught.exception.code, "install-mismatch")
+        self.assertIn("different commit", caught.exception.message)
+
+    def test_a_correct_install_passes_the_check_of_the_installed_copy(self):
+        result = scanner.do_scan(self.repo)
+        done = scanner.do_install(result["id"], result["head"], True, result["token"], **EXPECT)
+        self.assertEqual(done["commit"], result["head"])
+        self.assertTrue(self.present("fixture.bound"))
 
 
 if __name__ == "__main__":
