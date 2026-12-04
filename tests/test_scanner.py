@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """python3 tests/test_scanner.py  (builds the fixtures in a temp folder itself)"""
+import fcntl
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -500,6 +502,207 @@ class Budget(unittest.TestCase):
         with mock.patch.object(scanner, "MAX_GIT_FILE_BYTES", 1_000_000):
             code, out, err = scanner.git(["-c", "alias.lim=!ulimit -f", "lim"], cwd=folder, budget_dir=folder, check=False)
         self.assertEqual(out.strip(), str(1_000_000 // 512))  # bash reports 512-byte blocks
+
+
+class Deadlines(unittest.TestCase):
+    """The wall-clock limit holds while git is read and waited for, however it stalls
+    (the 0.1.4 review: a stalled git outlived the limit)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        os.environ["PLUGIN_GUARD_TMP"] = os.path.join(cls.tmp.name, "work")
+        cls.folder = os.path.join(cls.tmp.name, "f")
+        os.makedirs(cls.folder)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def stalled(self, script, call):
+        """Run `call` against a git alias that behaves as `script` says, with a
+        2 s limit. It must raise git-timeout well before the alias would end."""
+        args = ["-c", f"alias.stall=!{script}", "stall"]
+        started = time.monotonic()
+        with mock.patch.object(scanner, "GIT_TIMEOUT", 2):
+            with self.assertRaises(scanner.GuardError) as caught:
+                call(args)
+        self.assertEqual(caught.exception.code, "git-timeout")
+        self.assertLess(time.monotonic() - started, 9)
+
+    def test_a_git_that_writes_nothing_is_stopped_on_time(self):
+        self.stalled("sleep 30", lambda a: scanner.git_read_capped(a, self.folder, 1000))
+
+    def test_a_git_that_writes_a_little_and_stalls_is_stopped_on_time(self):
+        self.stalled("echo partial; sleep 30", lambda a: scanner.git_read_capped(a, self.folder, 1000))
+
+    def test_a_git_that_closes_its_output_and_hangs_is_stopped_on_time(self):
+        self.stalled("exec 1>&-; sleep 30", lambda a: scanner.git_read_capped(a, self.folder, 1000))
+
+    def test_a_child_that_keeps_the_pipe_open_after_git_exits_is_stopped_on_time(self):
+        self.stalled("(sleep 30 &) ; exit 0", lambda a: scanner.git_read_capped(a, self.folder, 1000))
+
+    def test_a_stalled_tree_listing_is_stopped_on_time(self):
+        fake = os.path.join(self.tmp.name, "bin")
+        os.makedirs(fake, exist_ok=True)
+        with open(os.path.join(fake, "git"), "w") as handle:
+            handle.write("#!/bin/sh\nsleep 30\n")
+        os.chmod(os.path.join(fake, "git"), 0o755)
+        started = time.monotonic()
+        with mock.patch.dict(os.environ, {"PATH": fake + os.pathsep + os.environ["PATH"]}), mock.patch.object(scanner, "GIT_TIMEOUT", 2):
+            with self.assertRaises(scanner.GuardError) as caught:
+                scanner.check_tree_budget(self.folder)
+        self.assertEqual(caught.exception.code, "git-timeout")
+        self.assertLess(time.monotonic() - started, 9)
+
+    def test_a_stalled_stream_leaves_nothing_running(self):
+        marker = os.path.join(self.folder, "alive")
+        self.stalled(f"(sleep 3; touch {marker}) & sleep 30", lambda a: scanner.git_read_capped(a, self.folder, 1000))
+        time.sleep(4)
+        self.assertFalse(os.path.exists(marker), "a background process outlived the kill")
+
+    def test_a_normal_stream_is_unchanged(self):
+        data, cut = scanner.git_read_capped(["-c", "alias.say=!printf 'a\\nb\\nc\\n'", "say"], self.folder, 1000)
+        self.assertEqual((data, cut), (b"a\nb\nc\n", False))
+        data, cut = scanner.git_read_capped(["-c", "alias.say=!printf 'a\\nb\\nc\\n'", "say"], self.folder, 3)
+        self.assertEqual((data, cut), (b"a\n", True))
+
+
+class Install(unittest.TestCase):
+    """An install belongs to the commit and the scan the person was shown."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        t = self.tmp.name
+        self.env = mock.patch.dict(os.environ, {
+            "PLUGIN_GUARD_TMP": os.path.join(t, "work"), "XDG_STATE_HOME": os.path.join(t, "state"),
+            "XDG_CONFIG_HOME": os.path.join(t, "config"),
+            "PATH": os.path.join(t, "bin") + os.pathsep + os.environ["PATH"]})
+        self.env.start()
+        os.makedirs(os.path.join(t, "bin"))
+        self.adder("""#!/bin/sh
+id=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]+'/manifest.json'))['id'])" "$1")
+mkdir -p "$XDG_CONFIG_HOME/omarchy/plugins" && cp -a "$1" "$XDG_CONFIG_HOME/omarchy/plugins/$id"
+""")
+        self.repo = os.path.join(t, "repo")
+        os.makedirs(self.repo)
+        self.git("init", "-q", "-b", "main")
+        with open(os.path.join(self.repo, "manifest.json"), "w") as handle:
+            handle.write('{"schemaVersion": 1, "id": "fixture.bound", "name": "Bound", "version": "1.0.0"}')
+        self.commit("one")
+
+    def tearDown(self):
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def adder(self, script):
+        path = os.path.join(self.tmp.name, "bin", "omarchy-plugin-add")
+        with open(path, "w") as handle:
+            handle.write(script)
+        os.chmod(path, 0o755)
+
+    def git(self, *args):
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=self.repo,
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, text):
+        with open(os.path.join(self.repo, "notes.txt"), "w") as handle:
+            handle.write(text)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", text)
+        return self.git("rev-parse", "HEAD")
+
+    def installed(self):
+        return os.path.lexists(os.path.join(self.tmp.name, "config", "omarchy", "plugins", "fixture.bound"))
+
+    def refused(self, code, *args, **kw):
+        with self.assertRaises(scanner.GuardError) as caught:
+            scanner.do_install(*args, **kw)
+        self.assertEqual(caught.exception.code, code)
+        self.assertFalse(self.installed())
+
+    def test_every_scan_gets_its_own_token(self):
+        first = scanner.do_scan(self.repo)
+        second = scanner.do_scan(self.repo)
+        self.assertTrue(first["token"] and second["token"])
+        self.assertNotEqual(first["token"], second["token"])
+
+    def test_an_install_of_an_older_result_is_refused_after_a_rescan(self):
+        first = scanner.do_scan(self.repo)
+        shown_commit, shown_token = first["head"], first["token"]
+        self.commit("two")
+        second = scanner.do_scan(self.repo)
+        self.assertNotEqual(second["head"], shown_commit)
+        # What the older panel still shows: the first commit and the first scan.
+        self.refused("scan-replaced", first["id"], shown_commit, True, shown_token)
+        self.refused("not-scanned", first["id"], shown_commit, True)  # even without the token
+        self.refused("scan-replaced", first["id"], second["head"], True, shown_token)
+
+    def test_an_install_names_the_commit_it_gets(self):
+        first = scanner.do_scan(self.repo)
+        self.commit("two")
+        second = scanner.do_scan(self.repo)
+        result = scanner.do_install(second["id"], second["head"], True, second["token"])
+        self.assertEqual(result["commit"], second["head"])
+        self.assertTrue(self.installed())
+        with open(os.path.join(result["path"], "notes.txt")) as handle:
+            self.assertEqual(handle.read(), "two")
+
+    def test_a_short_or_odd_commit_is_refused(self):
+        result = scanner.do_scan(self.repo)
+        self.refused("invalid-sha", result["id"], result["head"][:10], True, result["token"])
+        self.refused("invalid-sha", result["id"], "--oops", True, result["token"])
+
+    def test_a_rescan_while_the_question_is_open_cancels_the_install(self):
+        shown = scanner.do_scan(self.repo)
+
+        class Terminal(io.StringIO):
+            def isatty(self):
+                return True
+
+        def answer(prompt):
+            self.commit("two")
+            scanner.do_scan(self.repo)  # somebody scans the same repository meanwhile
+            return "yes"
+
+        with mock.patch.object(sys, "stdin", Terminal()), mock.patch.object(sys, "stdout", Terminal()), \
+                mock.patch("builtins.input", answer):
+            self.refused("scan-replaced", shown["id"], shown["head"], False, shown["token"])
+
+    def test_a_scan_waits_for_an_install_and_says_when_it_is_busy(self):
+        result = scanner.do_scan(self.repo)
+        lock_path = os.path.join(self.tmp.name, "state", "plugin-guard", "locks", result["id"] + ".lock")
+        with open(lock_path, "w") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            started = time.monotonic()
+            with mock.patch.object(scanner, "LOCK_WAIT", 1):
+                with self.assertRaises(scanner.GuardError) as caught:
+                    scanner.do_scan(self.repo)
+                self.assertEqual(caught.exception.code, "busy")
+                with self.assertRaises(scanner.GuardError) as caught:
+                    scanner.do_install(result["id"], result["head"], True, result["token"])
+                self.assertEqual(caught.exception.code, "busy")
+            self.assertLess(time.monotonic() - started, 6)
+        scanner.do_scan(self.repo)  # free again
+
+    def test_a_stalled_installer_is_stopped_on_time_with_everything_it_started(self):
+        marker = os.path.join(self.tmp.name, "alive")
+        self.adder(f"#!/bin/sh\n(sleep 3; touch {marker}) &\nsleep 30\n")
+        result = scanner.do_scan(self.repo)
+        started = time.monotonic()
+        with mock.patch.object(scanner, "GIT_TIMEOUT", 2):
+            with self.assertRaises(scanner.GuardError) as caught:
+                scanner.do_install(result["id"], result["head"], True, result["token"])
+        self.assertEqual(caught.exception.code, "timeout")
+        self.assertLess(time.monotonic() - started, 12)
+        time.sleep(4)
+        self.assertFalse(os.path.exists(marker), "a process the installer started outlived the kill")
+
+    def test_a_failing_installer_is_reported(self):
+        self.adder("#!/bin/sh\necho nope >&2\nexit 3\n")
+        result = scanner.do_scan(self.repo)
+        self.refused("install-failed", result["id"], result["head"], True, result["token"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

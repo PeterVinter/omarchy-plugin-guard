@@ -34,6 +34,13 @@ Panel {
   property string urlText: ""
   property string shaText: ""
   property string confirming: ""       // "" | "head" | "verified"
+  // What the question on screen is about, fixed when it was asked: the exact
+  // commit, the scan it came from and that scan's id. The install is bound to
+  // these, never to whatever last.json holds when Confirm is pressed.
+  property string confirmCommit: ""
+  property string confirmToken: ""
+  property string confirmId: ""
+  property string resultToken: ""
   property string installError: ""
   property real resultStamp: 0
   property bool openHigh: true
@@ -179,8 +186,10 @@ Panel {
     if (parsed && typeof parsed !== "object") parsed = null
     result = parsed
     var stamp = parsed ? Number(parsed.scannedAt) || 0 : 0
-    if (stamp !== resultStamp) {
+    var token = parsed && parsed.token ? String(parsed.token) : ""
+    if (stamp !== resultStamp || token !== resultToken) {
       resultStamp = stamp
+      resultToken = token
       confirming = ""
       installError = ""
       var c = parsed && parsed.ok && parsed.counts ? parsed.counts : { high: 0, medium: 0 }
@@ -215,6 +224,9 @@ Panel {
   function requestInstall(which) {
     if (!installable || busy) return
     installError = ""
+    confirmCommit = String(which === "verified" ? result.verified : result.head)
+    confirmToken = String(result.token || "")
+    confirmId = String(result.id || "")
     confirming = which
   }
 
@@ -222,9 +234,16 @@ Panel {
   // plugin and the commit has been on screen.
   function confirmInstall() {
     if (!installable || busy || confirming === "") return
-    var command = ["python3", "-I", scannerPath, "install", "--json", "--yes"]
-    if (confirming === "verified") command.push("--commit", String(result.verified))
-    command.push("--", String(result.id))
+    // The result on screen must still be the scan the question was asked about.
+    if (!result || String(result.token || "") !== confirmToken || String(result.id || "") !== confirmId
+        || confirmToken === "" || confirmCommit === "") {
+      confirming = ""
+      installError = strings.t("install.changed")
+      return
+    }
+    var command = ["python3", "-I", scannerPath, "install", "--json", "--yes",
+                   "--commit", confirmCommit, "--token", confirmToken]
+    command.push("--", confirmId)
     stage = "installing"
     phase = "installing"
     worker.command = command
@@ -711,8 +730,7 @@ Panel {
             if (root.phase === "installing") return strings.t("stage.installing")
             if (root.installError !== "") return strings.t("install.failed") + ": " + root.installError
             if (root.confirming !== "") {
-              var sha = root.confirming === "verified" ? root.result.verified : root.result.head
-              return strings.t("install.question").arg(String(root.result.pluginId)).arg(Risk.shortSha(sha)) + " "
+              return strings.t("install.question").arg(String(root.result.pluginId)).arg(Risk.shortSha(root.confirmCommit)) + " "
                 + (root.verdict === "danger" && root.confirming === "head" ? strings.t("install.warningDanger") : strings.t("install.warning"))
             }
             if (root.result.installed)
