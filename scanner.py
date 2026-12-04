@@ -7,7 +7,7 @@ loaded. The only network access is `git clone` / `git fetch`.
 
     scanner.py scan <git-url> [--verified SHA] [--json]
     scanner.py scan-dir <folder> [--json]
-    scanner.py install <scan-id> [--commit SHA] [--token TOKEN] [--yes] [--json]
+    scanner.py install <scan-id> [--commit SHA] [--token TOKEN] [--expect-id ID] [--expect-version V] [--yes] [--json]
     scanner.py last [--json]
     scanner.py clean
 
@@ -33,7 +33,7 @@ import sys
 import tempfile
 import time
 
-VERSION = "0.1.5"
+VERSION = "0.1.6"
 
 HIGH, MEDIUM, INFO = "high", "medium", "info"
 SEVERITY_ORDER = {HIGH: 0, MEDIUM: 1, INFO: 2}
@@ -43,6 +43,7 @@ MAX_FILES = 3000
 MAX_FINDINGS = 400
 MAX_SNIPPET = 180
 MAX_DIFF_LINES = 3000
+MAX_MANIFEST_BYTES = 200_000      # the most of a manifest.json that is ever read, from a checkout or from git
 MAX_DIFF_BYTES = 8_000_000        # read from `git diff` at most this much; the rest is cut
 MAX_NUMSTAT_BYTES = 2_000_000     # same for the per-file list of `git diff --numstat`
 GIT_TIMEOUT = 180
@@ -975,12 +976,41 @@ def read_manifest(root):
         return None, "manifest.json is missing, so this is not an Omarchy plugin"
     try:
         with open(path, "rb") as handle:
-            manifest = json.loads(handle.read(200_000).decode("utf-8", "replace"))
+            manifest = json.loads(handle.read(MAX_MANIFEST_BYTES).decode("utf-8", "replace"))
     except (OSError, ValueError) as error:
         return None, f"manifest.json is not valid JSON ({clean_text(error, 80)})"
     if not isinstance(manifest, dict):
         return None, "manifest.json is not a JSON object"
     return manifest, ""
+
+
+def plugin_identity(manifest):
+    """The id, name and version a manifest declares, as short plain text. This is
+    what a person is shown before an install and what the install is checked
+    against, so both come from the same function."""
+    def text(key):
+        value = manifest.get(key, "") if isinstance(manifest, dict) else ""
+        return clean_text(value, 120) if isinstance(value, (str, int, float)) else ""
+    return {key: text(key) for key in ("id", "name", "version")}
+
+
+def manifest_at(repo, sha):
+    """The identity declared by manifest.json in the commit `sha`, read from git's
+    objects (at most MAX_MANIFEST_BYTES of it). Returns (identity, problem);
+    identity is {} when the commit has no readable manifest."""
+    try:
+        data, cut = git_read_capped(["show", f"{sha}:manifest.json"], repo, MAX_MANIFEST_BYTES)
+    except GuardError as error:
+        return {}, clean_text(error.message, 120)
+    if cut:
+        return {}, "manifest.json is too large to read"
+    try:
+        manifest = json.loads(data.decode("utf-8", "replace"))
+    except ValueError:
+        return {}, "manifest.json is not valid JSON"
+    if not isinstance(manifest, dict):
+        return {}, "manifest.json is not a JSON object"
+    return plugin_identity(manifest), ""
 
 
 def manifest_findings(scan, manifest, problem):
@@ -1210,7 +1240,14 @@ def scan_locked(url, verified, scan_id):
         progress("diffing")
         diff = diff_since(repo, verified.lower(), head, result)
 
+    # Who the person is told they are installing, per commit that can be installed.
+    verified_plugin, verified_problem = ({}, "")
+    if diff and diff.get("ok"):
+        verified_plugin, verified_problem = manifest_at(repo, diff["sha"])
+
     result.update({
+        "headPlugin": plugin_identity(result.get("manifest") or {}),
+        "verifiedPlugin": verified_plugin, "verifiedPluginProblem": verified_problem,
         "ok": True, "version": VERSION, "id": scan_id, "url": url, "dir": repo,
         "head": head, "headSubject": clean_text(subject, 120), "headDate": clean_text(date, 40),
         "scannedAt": int(time.time()), "verified": diff["sha"] if diff and diff.get("ok") else "", "diff": diff,
@@ -1248,7 +1285,22 @@ def check_scan_current(meta, token, target, repo):
         raise GuardError("tampered", "The scanned clone changed after the scan. Scan again.")
 
 
-def do_install(scan_id, commit="", assume_yes=False, token=""):
+def installed_problem(installed, plugin_id, target):
+    """After `omarchy plugin add`: is what is on disk the plugin and the commit that
+    was checked? Returns what differs, or "" when it is as expected."""
+    manifest, problem = read_manifest(installed)
+    if manifest is None:
+        return problem
+    if plugin_identity(manifest)["id"] != plugin_id:
+        return f"its manifest says '{plugin_identity(manifest)['id']}'"
+    if os.path.isdir(os.path.join(installed, ".git")):
+        code, out, _ = git(["rev-parse", "HEAD"], cwd=installed, check=False)
+        if code != 0 or out.strip() != target:
+            return "it is at a different commit"
+    return ""
+
+
+def do_install(scan_id, commit="", assume_yes=False, token="", expect_id=None, expect_version=None):
     """Install a scanned commit.
 
     `commit` and `token` bind the install to what the caller was shown: the
@@ -1257,9 +1309,16 @@ def do_install(scan_id, commit="", assume_yes=False, token=""):
     is on disk (the command line, where a person types the id). Everything that
     reads or replaces the scan runs under the repository's lock, and the lock is
     given up only for the interactive question, after which the scan is checked
-    again."""
+    again.
+
+    `expect_id` and `expect_version` are the plugin the caller showed: the install
+    reads the manifest of the commit it checks out and refuses if that is a
+    different plugin or version. A caller that binds the install to a scan with a
+    token must say what it expects."""
     if not re.match(r"^[a-z0-9._-]+$", scan_id or ""):
         raise GuardError("not-found", "Unknown scan id")
+    if token and expect_id is None:
+        raise GuardError("invalid-request", "An install bound to a scan must say which plugin it expects")
     commit = (commit or "").lower()
     if commit and not re.match(r"^[0-9a-f]{40,64}$", commit):
         raise GuardError("invalid-sha", "The commit to install must be a full hex SHA")
@@ -1291,6 +1350,12 @@ def do_install(scan_id, commit="", assume_yes=False, token=""):
         plugin_id = str(manifest.get("id", ""))
         if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", plugin_id) or ".." in plugin_id:
             raise GuardError("not-a-plugin", "The manifest has no valid plugin id")
+        identity = plugin_identity(manifest)
+        for label, expected, found in (("plugin", expect_id, identity["id"]), ("version", expect_version, identity["version"])):
+            if expected is not None and found != expected:
+                shutil.rmtree(stage, ignore_errors=True)
+                raise GuardError("plugin-changed", f"The commit {target[:12]} holds {label} '{found}', not '{expected}', which is what you were shown. "
+                                                   "Nothing was installed. Scan again and check what it says.")
         plugins = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config"), "omarchy", "plugins")
         if os.path.lexists(os.path.join(plugins, plugin_id)):
             raise GuardError("already-installed", f"{plugin_id} is already installed. Remove it first with: omarchy plugin remove {plugin_id}")
@@ -1322,6 +1387,10 @@ def do_install(scan_id, commit="", assume_yes=False, token=""):
             lines = (err.strip() or out.strip()).splitlines()
             raise GuardError("install-failed", clean_text(lines[-1] if lines else "omarchy plugin add failed", 300))
         installed = os.path.join(plugins, plugin_id)
+        problem = installed_problem(installed, plugin_id, target)
+        if problem:
+            raise GuardError("install-mismatch", f"{plugin_id} was installed, but it is not exactly what was checked ({problem}). "
+                                                 f"Look at {installed}; remove it with: omarchy plugin remove {plugin_id}")
         # Point the checkout back at the real repository instead of /tmp.
         git(["remote", "set-url", "origin", meta["url"]], cwd=installed, check=False)
         shutil.rmtree(stage, ignore_errors=True)
@@ -1415,6 +1484,8 @@ def main(argv=None):
     p.add_argument("scan_id")
     p.add_argument("--commit", default="", metavar="SHA")
     p.add_argument("--token", default="", metavar="TOKEN", help="the scan the caller was shown (the panel passes it)")
+    p.add_argument("--expect-id", default=None, metavar="ID", help="the plugin id the caller showed; refuse if the commit holds another")
+    p.add_argument("--expect-version", default=None, metavar="VERSION", help="the plugin version the caller showed")
     p.add_argument("--yes", action="store_true", help="skip the interactive confirmation")
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("last", help="show the last scan result")
@@ -1445,7 +1516,7 @@ def main(argv=None):
                 if os.path.isdir(base):
                     code, out, _ = git(["rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}"], cwd=base, check=False)
                     commit = out.strip() if code == 0 else commit
-            result = do_install(args.scan_id, commit, args.yes, args.token)
+            result = do_install(args.scan_id, commit, args.yes, args.token, args.expect_id, args.expect_version)
             try:  # let the panel show that this scan has been installed
                 with open(last_path, encoding="utf-8") as handle:
                     last = json.load(handle)

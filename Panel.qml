@@ -40,6 +40,9 @@ Panel {
   property string confirmCommit: ""
   property string confirmToken: ""
   property string confirmId: ""
+  property string confirmPluginId: ""       // the plugin the selected commit declares (not HEAD's, unless HEAD is selected)
+  property string confirmPluginVersion: ""
+  property string confirmOtherId: ""        // HEAD's plugin id, when the verified commit declares another
   property string resultToken: ""
   property string installError: ""
   property real resultStamp: 0
@@ -56,6 +59,10 @@ Panel {
   readonly property bool movedPastVerified: !!diff && diff.ok === true && diff.identical === false
   readonly property bool installable: view === "result" && !!result.id && !!result.pluginId && !result.installed
   readonly property bool busy: phase !== "idle"
+  // The verified commit can be installed only if its own manifest could be read:
+  // the question names the plugin that commit holds, never the one HEAD holds.
+  readonly property bool verifiedKnown: !!result && !!result.verifiedPlugin && !!result.verifiedPlugin.id
+  readonly property bool verifiedDiffers: !!result && !!result.verified && result.verified !== result.head
 
   readonly property string scannerPath: Qt.resolvedUrl("scanner.py").toString().replace(/^file:\/\//, "")
   readonly property string stateHome: Quickshell.env("XDG_STATE_HOME") || (Quickshell.env("HOME") + "/.local/state")
@@ -224,6 +231,16 @@ Panel {
   function requestInstall(which) {
     if (!installable || busy) return
     installError = ""
+    // Who the selected commit is, from the manifest of that commit.
+    var plugin = which === "verified" ? (result.verifiedPlugin || {}) : (result.headPlugin || {})
+    if (!plugin.id) {
+      installError = strings.t("install.unknownPlugin")
+      return
+    }
+    var head = result.headPlugin || {}
+    confirmPluginId = String(plugin.id)
+    confirmPluginVersion = String(plugin.version || "")
+    confirmOtherId = which === "verified" && head.id && head.id !== plugin.id ? String(head.id) : ""
     confirmCommit = String(which === "verified" ? result.verified : result.head)
     confirmToken = String(result.token || "")
     confirmId = String(result.id || "")
@@ -236,13 +253,14 @@ Panel {
     if (!installable || busy || confirming === "") return
     // The result on screen must still be the scan the question was asked about.
     if (!result || String(result.token || "") !== confirmToken || String(result.id || "") !== confirmId
-        || confirmToken === "" || confirmCommit === "") {
+        || confirmToken === "" || confirmCommit === "" || confirmPluginId === "") {
       confirming = ""
       installError = strings.t("install.changed")
       return
     }
     var command = ["python3", "-I", scannerPath, "install", "--json", "--yes",
-                   "--commit", confirmCommit, "--token", confirmToken]
+                   "--commit", confirmCommit, "--token", confirmToken,
+                   "--expect-id=" + confirmPluginId, "--expect-version=" + confirmPluginVersion]
     command.push("--", confirmId)
     stage = "installing"
     phase = "installing"
@@ -724,18 +742,23 @@ Panel {
           font.pixelSize: Style.font.body
           color: root.installError !== "" ? root.dangerColor
             : root.confirming !== "" ? (root.verdict === "danger" && root.confirming === "head" ? root.dangerColor : root.fg)
+            : (root.installable && root.verifiedDiffers && !root.verifiedKnown) ? root.fg
             : root.safeColor
           text: {
             if (root.view !== "result") return ""
             if (root.phase === "installing") return strings.t("stage.installing")
             if (root.installError !== "") return strings.t("install.failed") + ": " + root.installError
             if (root.confirming !== "") {
-              return strings.t("install.question").arg(String(root.result.pluginId)).arg(Risk.shortSha(root.confirmCommit)) + " "
+              var who = root.confirmPluginId + (root.confirmPluginVersion !== "" ? " " + root.confirmPluginVersion : "")
+              return strings.t("install.question").arg(who).arg(Risk.shortSha(root.confirmCommit)) + " "
+                + (root.confirmOtherId !== "" ? strings.t("install.idDiffers").arg(root.confirmOtherId).arg(root.confirmPluginId) + " " : "")
+                + (root.confirming === "verified" ? strings.t("install.verifiedNotScanned") + " " : "")
                 + (root.verdict === "danger" && root.confirming === "head" ? strings.t("install.warningDanger") : strings.t("install.warning"))
             }
             if (root.result.installed)
               return strings.t("install.done").arg(String(root.result.installed.pluginId)).arg(Risk.shortSha(root.result.installed.commit))
                 + "\n" + strings.t("install.next").arg(String(root.result.installed.pluginId))
+            if (root.installable && root.verifiedDiffers && !root.verifiedKnown) return strings.t("install.verifiedUnknown")
             return ""
           }
         }
@@ -757,7 +780,7 @@ Panel {
           }
 
           Button {
-            visible: root.confirming === "" && root.installable && !!root.result.verified && root.result.verified !== root.result.head
+            visible: root.confirming === "" && root.installable && root.verifiedDiffers && root.verifiedKnown
             text: root.view === "result" ? strings.t("install.verified").arg(Risk.shortSha(root.result.verified)) : ""
             bordered: true
             focusable: true

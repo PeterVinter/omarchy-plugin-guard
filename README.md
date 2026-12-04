@@ -84,8 +84,10 @@ to decide on:
 
 **Panel.** Click the shield in the bar. Paste a git URL, optionally the verified commit SHA,
 and press Enter. Tab moves between the fields, the sections and the buttons, Enter or Space
-opens a section, Esc closes the panel. Install asks a second time, naming the plugin and the
-commit, with the focus on Back.
+opens a section, Esc closes the panel. Install asks a second time, naming the plugin, its
+version and the commit, all read from the manifest of that commit (for "Install verified" that
+is the verified commit's manifest, not HEAD's, and a different plugin id in HEAD is called
+out), with the focus on Back. The install checks it again before it installs anything.
 
 The shield shows the last result: outline (nothing scanned), check (safe), outlined alert
 (caution), solid alert (danger), crossed out (the scan failed). It breathes while a scan
@@ -99,6 +101,8 @@ plugin-guard scan https://github.com/user/plugin.git --verified <sha>   # adds t
 plugin-guard scan <url> --json
 plugin-guard install <scan-id>                  # the scanned HEAD, asks you to type yes
 plugin-guard install <scan-id> --commit <sha>   # the verified commit (the full SHA)
+plugin-guard install <scan-id> --commit <sha> --expect-id <id> [--expect-version <v>]
+                                                # refuse unless that commit holds this plugin (the panel passes both)
 plugin-guard last                               # the last result again
 plugin-guard clean                              # delete the copies in /tmp
 ```

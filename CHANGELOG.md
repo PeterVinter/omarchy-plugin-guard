@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.6
+
+Fixes the Medium finding from the review of 0.1.5 (`scanner.py`, `Panel.qml`): the confirmation for "Install verified" named the plugin of HEAD while the installer read the older commit's manifest.
+
+- **The question names the plugin of the commit that will be installed.** Every scan now records who each installable commit is (`headPlugin`, `verifiedPlugin`: id, name, version), read for the verified commit straight from git's objects (`git show <sha>:manifest.json`, at most 200 KB, under the same deadline as every git call) and shown for HEAD from the scan. The panel fixes that identity when the question is asked and shows "Install <id> <version> at commit <sha>?". If the verified commit declares another plugin than HEAD, the question says so ("Careful: HEAD of this repository is the plugin X, but this commit is Y") and that this commit was not scanned, only compared with HEAD. If the verified commit's manifest cannot be read, "Install verified" is not offered at all and the panel says why.
+- **The installer verifies it.** The panel sends `--expect-id` and `--expect-version` with the commit and the token; the installer reads the manifest of the commit it checks out and refuses with `plugin-changed` (nothing installed, the staged copy removed) if the id or the version differs from what was shown. An install bound to a scan with a token that does not say what it expects is refused (`invalid-request`), so a caller cannot forget it. On the command line the prompt already printed the id of the staged manifest.
+- **What ends up on disk is checked too.** After `omarchy plugin add` the installed folder must hold a readable manifest with the expected id and, when it is a git checkout, be at exactly the commit that was checked; if not, the install is reported as `install-mismatch`, with the folder to look at and the command to remove it, and nothing is recorded as reviewed. Nothing is deleted automatically.
+- Tests (8 new): the scan names both commits; the verified commit installs the plugin it declares; a commit that holds another plugin or version than the one shown is refused, both ways round, and leaves nothing behind; a bound install must say what it expects; a verified commit without a readable manifest is unknown, not guessed; an oversized manifest is cut, not read whole; an installer that leaves another id or another commit in the folder is caught; a correct install passes. 0.1.5 has no way to say what is expected, so none of the install tests can run on it.
+
 ## 0.1.5
 
 Fixes the Medium finding from the review of 0.1.4 (`Panel.qml`, `scanner.py`).
