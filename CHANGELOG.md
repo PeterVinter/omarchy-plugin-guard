@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.4
+
+Fixes the Medium finding from the review of 0.1.3 (`scanner.py`, the comparison against a verified commit).
+
+- **The comparison baseline is fetched under the same budget as the scan.** `diff_since` fetched the verified commit with no limit at all, so a huge history behind that commit could fill the disk. The fetch now runs under the same disk budget, CPU and file-size limits and timeout as the clone, and the tree of the baseline commit is checked against the same file and size limits before it is diffed. If any of that is refused, the scan still finishes and shows its verdict; only the comparison reports why it could not be made.
+- **The diff is read in bounded pieces.** `git diff` and `git diff --numstat` were read completely into memory before the 3000-line display cap was applied. They are now read from a pipe, and git is killed when 8 MB of the diff (2 MB of the file list) has been read. The result says so (`cut`), cuts the text back to its last complete line, and the summary tells you the counts and the "new" marks are incomplete, instead of presenting a partial diff as the whole change.
+- Tests: the baseline fetch has a disk budget; the baseline tree is checked; a refused baseline fails the diff but not the scan; a large diff is cut and says so; an endless diff is stopped at the cap; a diff under the cap is read whole; a failing git is reported. All seven fail on 0.1.3.
+
 ## 0.1.3
 
 - **A password manager or keyring named alone is a medium finding, not a high one.** `gnome-keyring`, `libsecret`, `kwallet`, `Bitwarden` and `1Password` used to be "touches credentials, keyrings or browser profiles" (high) wherever the word appeared, so a catalog entry for a password manager, or a list of secrets to mask, made a plugin DANGER. They are now a medium `sensitive-name` ("Names a password manager or keyring"). The same names as part of a path (`~/.config/Bitwarden`, `/usr/bin/kwalletd6`, `gnome-keyring/`) and everything that reaches a store (`~/.ssh`, `~/.gnupg`, `~/.local/share/keyrings`, `secret-tool`, `org.freedesktop.secrets`, browser profiles, `Login Data`, `~/.config/gh/hosts` and the rest) stay high.

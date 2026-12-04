@@ -271,6 +271,51 @@ class CloneAndDiff(unittest.TestCase):
         self.assertTrue(any(f["new"] for f in result["findings"]))
         self.assertTrue(result["dir"].startswith(os.environ["PLUGIN_GUARD_TMP"]))
 
+    def test_the_baseline_is_fetched_under_the_disk_budget(self):
+        calls = []
+        real = scanner.git
+        def spy(args, *rest, **kw):
+            calls.append((args[0], kw.get("budget_dir")))
+            return real(args, *rest, **kw)
+        with mock.patch.object(scanner, "git", spy):
+            scanner.do_scan(os.path.join(self.tmp.name, "fx", "clean"), "deadbeefdeadbeef")
+        fetches = [budget for name, budget in calls if name == "fetch"]
+        self.assertEqual(len(fetches), 1)
+        self.assertTrue(fetches[0], "the fetch of the comparison baseline had no disk budget")
+
+    def test_the_baseline_tree_is_checked_against_the_budget(self):
+        seen = []
+        real = scanner.check_tree_budget
+        def spy(repo, ref="HEAD"):
+            seen.append(ref)
+            return real(repo, ref)
+        with mock.patch.object(scanner, "check_tree_budget", spy):
+            scanner.do_scan(os.path.join(self.tmp.name, "fx", "malicious"), self.verified)
+        self.assertIn(self.verified, seen)
+
+    def test_an_oversized_baseline_tree_makes_the_diff_fail_not_the_scan(self):
+        real = scanner.check_tree_budget
+        def refuse_baseline(repo, ref="HEAD"):
+            if ref != "HEAD":
+                raise scanner.GuardError("too-large", "too big")
+            return real(repo, ref)
+        with mock.patch.object(scanner, "check_tree_budget", refuse_baseline):
+            result = scanner.do_scan(os.path.join(self.tmp.name, "fx", "malicious"), self.verified)
+        self.assertFalse(result["diff"]["ok"])
+        self.assertIn("too big", result["diff"]["error"])
+        self.assertEqual(result["verdict"], "danger")
+
+    def test_a_large_diff_is_cut_while_it_is_read_and_says_so(self):
+        full = scanner.do_scan(os.path.join(self.tmp.name, "fx", "malicious"), self.verified)["diff"]
+        self.assertFalse(full["cut"])
+        with mock.patch.object(scanner, "MAX_DIFF_BYTES", 300):
+            result = scanner.do_scan(os.path.join(self.tmp.name, "fx", "malicious"), self.verified)
+        diff = result["diff"]
+        self.assertTrue(diff["ok"] and diff["cut"] and diff["truncated"])
+        self.assertLess(diff["totalLines"], full["totalLines"])
+        self.assertIn("too large to read in full", diff["summary"])
+        self.assertEqual(result["verdict"], "danger")
+
     def test_unknown_sha_does_not_fail_the_scan(self):
         result = scanner.do_scan(os.path.join(self.tmp.name, "fx", "clean"), "deadbeefdeadbeef")
         self.assertEqual(result["verdict"], "safe")
@@ -376,6 +421,27 @@ class Budget(unittest.TestCase):
                 scanner.check_tree_budget(self.repo)
         self.assertEqual(caught.exception.code, "too-large")
         self.assertLess(time.monotonic() - started, 20)
+
+    def test_an_endless_diff_is_cut_at_the_cap_without_holding_it(self):
+        # Never ends: only reading in pieces and killing git at the cap can stop it.
+        script = 'while :; do printf "+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n"; done'
+        started = time.monotonic()
+        with self.endless_listing(script):
+            data, cut = scanner.git_read_capped(["diff"], self.repo, 100_000)
+        self.assertTrue(cut)
+        self.assertLessEqual(len(data), 100_000)
+        self.assertTrue(data.endswith(b"\n"))
+        self.assertLess(time.monotonic() - started, 20)
+
+    def test_a_diff_under_the_cap_is_read_whole(self):
+        data, cut = scanner.git_read_capped(["ls-tree", "-r", "-z", "HEAD"], self.repo, 1_000_000, sep=b"\0")
+        self.assertFalse(cut)
+        self.assertTrue(data.endswith(b"\0"))
+
+    def test_a_failing_git_is_reported(self):
+        with self.assertRaises(scanner.GuardError) as caught:
+            scanner.git_read_capped(["diff", "nonexistent-ref", "HEAD"], self.repo, 1_000)
+        self.assertEqual(caught.exception.code, "git-failed")
 
     def test_the_listing_is_not_written_to_a_temporary_file(self):
         with mock.patch.object(tempfile, "TemporaryFile", wraps=tempfile.TemporaryFile) as spy:

@@ -29,7 +29,7 @@ import sys
 import tempfile
 import time
 
-VERSION = "0.1.3"
+VERSION = "0.1.4"
 
 HIGH, MEDIUM, INFO = "high", "medium", "info"
 SEVERITY_ORDER = {HIGH: 0, MEDIUM: 1, INFO: 2}
@@ -39,6 +39,8 @@ MAX_FILES = 3000
 MAX_FINDINGS = 400
 MAX_SNIPPET = 180
 MAX_DIFF_LINES = 3000
+MAX_DIFF_BYTES = 8_000_000        # read from `git diff` at most this much; the rest is cut
+MAX_NUMSTAT_BYTES = 2_000_000     # same for the per-file list of `git diff --numstat`
 GIT_TIMEOUT = 180
 # Budget for fetching and checking out untrusted repository content. Every git
 # call that writes it runs under these, so a large repository is stopped while
@@ -454,6 +456,72 @@ def check_tree_budget(repo, ref="HEAD"):
             raise GuardError("git-failed", clean_text(lines[-1] if lines else "git failed", 300))
     finally:
         err_file.close()
+
+
+def git_read_capped(args, cwd, max_bytes, sep=b"\n"):
+    """Run git and read its output from a pipe, at most max_bytes of it. When
+    the output is longer, git is killed (it runs under the same CPU and file-size
+    limits and timeout as every other git call) and the part read so far is
+    returned with cut=True, cut back to its last complete line (or record, ending
+    in `sep`), so the
+    whole output is never held in a file or in memory. Returns (bytes, cut)."""
+    base, env = git_command_and_env()
+    err_file = tempfile.TemporaryFile()
+    try:
+        try:
+            process = subprocess.Popen(base + args, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.PIPE, stderr=err_file,
+                                       start_new_session=True, preexec_fn=git_limits)
+        except FileNotFoundError:
+            raise GuardError("git-missing", "git is not installed")
+
+        def stop():
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            process.wait()
+
+        chunks, total, cut = [], 0, False
+        deadline = time.monotonic() + GIT_TIMEOUT
+        try:
+            while True:
+                if time.monotonic() > deadline:
+                    raise GuardError("git-timeout", f"git {args[0]} timed out after {GIT_TIMEOUT}s")
+                chunk = os.read(process.stdout.fileno(), 65536)
+                if not chunk:
+                    break
+                if total + len(chunk) > max_bytes:
+                    chunks.append(chunk[:max_bytes - total])
+                    cut = True
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+        except GuardError:
+            stop()
+            raise
+        finally:
+            process.stdout.close()
+        if cut:
+            stop()
+        else:
+            process.wait()
+            try:
+                os.killpg(process.pid, signal.SIGKILL)  # anything git left behind
+            except OSError:
+                pass
+            if process.returncode != 0:
+                if process.returncode in (-signal.SIGXFSZ, -signal.SIGXCPU):
+                    raise GuardError("too-large", "git hit its file-size or CPU limit")
+                err_file.seek(0)
+                lines = err_file.read().decode("utf-8", "replace").strip().splitlines()
+                raise GuardError("git-failed", clean_text(lines[-1] if lines else "git failed", 300))
+    finally:
+        err_file.close()
+    data = b"".join(chunks)
+    if cut:
+        data = data[:data.rfind(sep) + len(sep)] if sep in data else b""
+    return data, cut
 
 
 # ------------------------------------------------------------------ scanner
@@ -980,20 +1048,30 @@ def scan_tree(root):
 # --------------------------------------------------------------------- diff
 
 def diff_since(repo, sha, head, result):
-    code, _, _ = git(["cat-file", "-e", f"{sha}^{{commit}}"], cwd=repo, check=False)
-    if code != 0:
-        progress("fetching")
-        git(["fetch", "--quiet", "origin", sha], cwd=repo, check=False)
+    """Compare HEAD with the verified commit. The commit is fetched under the
+    same disk, tree and git limits as the scan itself, and the diff is read in
+    bounded pieces, so a huge or hostile history cannot fill the disk or memory."""
+    cut = False
+    try:
         code, _, _ = git(["cat-file", "-e", f"{sha}^{{commit}}"], cwd=repo, check=False)
-    if code != 0:
-        return {"ok": False, "sha": sha, "error": f"Commit {sha[:12]} does not exist in this repository"}
-    full = git(["rev-parse", f"{sha}^{{commit}}"], cwd=repo)[1].strip()
-    ancestor = git(["merge-base", "--is-ancestor", full, head], cwd=repo, check=False)[0] == 0
-    commits = int(git(["rev-list", "--count", f"{full}..{head}"], cwd=repo)[1].strip() or 0)
-    common = ["--no-color", "--no-ext-diff", "--no-textconv", "--no-renames"]
-    numstat = git(["diff", "--numstat", "-z"] + common + [full, head], cwd=repo)[1]
+        if code != 0:
+            progress("fetching")
+            git(["fetch", "--quiet", "origin", sha], cwd=repo, check=False, budget_dir=os.path.dirname(repo))
+            code, _, _ = git(["cat-file", "-e", f"{sha}^{{commit}}"], cwd=repo, check=False)
+        if code != 0:
+            return {"ok": False, "sha": sha, "error": f"Commit {sha[:12]} does not exist in this repository"}
+        full = git(["rev-parse", f"{sha}^{{commit}}"], cwd=repo)[1].strip()
+        check_tree_budget(repo, full)
+        ancestor = git(["merge-base", "--is-ancestor", full, head], cwd=repo, check=False)[0] == 0
+        commits = int(git(["rev-list", "--count", f"{full}..{head}"], cwd=repo)[1].strip() or 0)
+        common = ["--no-color", "--no-ext-diff", "--no-textconv", "--no-renames"]
+        numstat, numstat_cut = git_read_capped(["diff", "--numstat", "-z"] + common + [full, head], repo, MAX_NUMSTAT_BYTES, sep=b"\0")
+        diff_bytes, diff_cut = git_read_capped(["diff", "-U3"] + common + [full, head], repo, MAX_DIFF_BYTES)
+    except GuardError as error:
+        return {"ok": False, "sha": sha, "error": error.message}
+    cut = numstat_cut or diff_cut
     files, insertions, deletions = [], 0, 0
-    for row in numstat.split("\0"):
+    for row in numstat.decode("utf-8", "replace").split("\0"):
         parts = row.split("\t")
         if len(parts) != 3:
             continue
@@ -1002,7 +1080,7 @@ def diff_since(repo, sha, head, result):
         insertions += added
         deletions += removed
         files.append({"path": clean_text(parts[2], 200), "added": added, "removed": removed, "binary": parts[0] == "-"})
-    text = git(["diff", "-U3"] + common + [full, head], cwd=repo)[1]
+    text = diff_bytes.decode("utf-8", "replace")
 
     # Which lines of HEAD are new since the verified commit.
     added_lines, current, number = {}, None, 0
@@ -1037,11 +1115,14 @@ def diff_since(repo, sha, head, result):
             summary += " The new lines add no high or medium findings."
         if not ancestor:
             summary += " Warning: the verified commit is not an ancestor of HEAD, so history was rewritten."
+        if cut:
+            summary += (f" The change is too large to read in full: only the first {MAX_DIFF_BYTES // 1_000_000} MB of the diff"
+                        " and the files listed so far were read, so the counts and the 'new' marks are incomplete.")
     return {
         "ok": True, "sha": full, "identical": head == full, "ancestor": ancestor, "commits": commits,
         "files": files[:200], "filesChanged": len(files), "insertions": insertions, "deletions": deletions,
         "newHigh": new_counts[HIGH], "newMedium": new_counts[MEDIUM],
-        "summary": summary, "lines": shown, "totalLines": len(lines), "truncated": len(lines) > MAX_DIFF_LINES,
+        "summary": summary, "lines": shown, "totalLines": len(lines), "truncated": cut or len(lines) > MAX_DIFF_LINES, "cut": cut,
     }
 
 
