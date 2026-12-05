@@ -55,6 +55,8 @@ Two things help you read a result without reading all of it.
   first among equals), each with the same two buttons as below,
 - the usual false alarms, shown only when they apply: findings in test folders, and findings that only name a
   password manager or a keyring.
+- a warning when the scan is incomplete (a file was too large, unreadable or not a regular file): the guide then
+  says part of the code was not read instead of "nothing notable", and the verdict is never Safe.
 
 Under each finding:
 

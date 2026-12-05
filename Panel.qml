@@ -101,7 +101,7 @@ Panel {
   readonly property color dangerColor: Risk.levelColor(themeColors, "danger", urgentHex, panelBgHex, hex(fg), 3)
   readonly property color infoColor: Risk.readable(hex(accent), panelBgHex, hex(fg), 3)
 
-  readonly property var guide: view === "result" ? Risk.triage(result.findings) : ({ caps: [], first: [], falseAlarms: [] })
+  readonly property var guide: view === "result" ? Risk.triage(result.findings) : ({ caps: [], first: [], falseAlarms: [], incomplete: false })
 
   // Scrolls the result list just far enough to show an item that was unfolded
   // (a finding's explanation): nothing moves when it is already in view. An
@@ -1492,11 +1492,12 @@ Panel {
         }
 
         Text {
-          visible: root.guide.caps.length === 0
+          visible: root.guide.caps.length === 0 || root.guide.incomplete
           textFormat: Text.PlainText
           width: guideBody.width
           wrapMode: Text.WordWrap
-          text: strings.t("guide.cap.none")
+          // An incomplete scan never says "nothing notable": it says what it did not read.
+          text: root.guide.incomplete ? strings.t("guide.incomplete") : strings.t("guide.cap.none")
           color: root.fg
           font.family: root.fontFamily
           font.pixelSize: Style.font.bodySmall

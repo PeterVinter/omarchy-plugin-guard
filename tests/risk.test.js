@@ -87,6 +87,52 @@ for (const bad of [
 ]) assert.strictEqual(R.sourceLink(...bad), "", JSON.stringify(bad))
 
 
+// Line numbers (stress test 2026-12-05 found "#LInfinity" and "#L1e+21"): only a whole number from 1 to 9999999 makes an anchor;
+// anything else links to the file without one, never a malformed fragment.
+{
+  const url = "https://github.com/a/b", sha = "0123456789abcdef0123456789abcdef01234567", at = "src/x.js"
+  const plain = R.sourceLink(url, sha, at, 0)
+  assert.ok(plain.endsWith("/src/x.js") && !plain.includes("#"))
+  for (const bad of [Infinity, -Infinity, NaN, 1e21, 1e8, -1, 0, null, undefined, "x", "12x", "1#x", "1e3", " 7", "", {}, [], true, "99999999"])
+    assert.strictEqual(R.sourceLink(url, sha, at, bad), plain, "line " + String(bad))
+  assert.ok(R.sourceLink(url, sha, at, 1).endsWith("#L1"))
+  assert.ok(R.sourceLink(url, sha, at, "12").endsWith("#L12"))
+  assert.ok(R.sourceLink(url, sha, at, 1.9).endsWith("#L1"))
+  assert.ok(R.sourceLink(url, sha, at, 9999999).endsWith("#L9999999"))
+}
+
+// A seeded random sweep over hostile URLs, commits, paths and line numbers. Whatever comes out is empty or a plain https link
+// to one of three hosts: no credentials or port, nothing but printable ASCII, no dot or empty path segment, no query, and at most
+// a "#L<number>" fragment. (The first run found the line-number cases above in 13 of 90 links; after the fix 0 of 115,923.)
+{
+  let a = 0x9e3779b9
+  const rnd = n => { a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) % n }
+  const pick = list => rnd(10) < 6 ? list[0] : list[rnd(list.length)]
+  const pre = ["https://", "http://", "ssh://git@", "git@", "git://", "file:///", "HTTPS://", "https:///", "javascript:", "//", " https://"]
+  const hosts = ["github.com", "gitlab.com", "GitHub.com", "codeberg.org", "github.com.", "github.com:443", "github.com@evil.com", "evil.com", "gıthub.com", "user:pw@github.com", "github.com\\@evil.com", "[::1]", "localhost", "github.com#x"]
+  const segs = ["a", "b", "..", ".", "", "a b", "a%2fb", "a\\b", "a?x=1", "a#f", "a@b", "é", "a\nb", "%2e%2e", ".git", "b.git", "a:b", "a\u202eb", "<x>"]
+  const shas = [sha40(), "abc1234", "ABCDEF1", "main", "", "1234567;rm", "../x"]
+  const files = ["Panel.qml", "a/b.js", "a b/c#d?.js", "../x", "a/../b", "/abs", "", "a//b", "a/./b", "a\\b", "a\nb", "%2e%2e/x", "dir/%23", "a/b/", "x\u0000y"]
+  const lines = [1, 0, -1, 1.7, "12", "x", NaN, Infinity, 1e21, null, undefined, "1#x"]
+  function sha40() { return "0123456789abcdef0123456789abcdef01234567" }
+  const allowed = new Set(["github.com", "gitlab.com", "codeberg.org"])
+  let made = 0
+  for (let i = 0; i < 60000; i++) {
+    const u = pick(pre) + pick(hosts) + (rnd(5) ? "/" : ":") + pick(segs) + "/" + pick(segs) + (rnd(4) ? "" : "/" + pick(segs)) + pick(["", "", ".git", "/", "?x", "#y"])
+    const out = R.sourceLink(u, pick(shas), pick(files), pick(lines))
+    if (out === "") continue
+    made++
+    const p = new URL(out)
+    assert.strictEqual(p.protocol, "https:", out)
+    assert.ok(allowed.has(p.hostname), out)
+    assert.ok(!p.username && !p.password && !p.port && !p.search, out)
+    assert.ok(/^[\x21-\x7e]+$/.test(out) && !out.includes("\\"), out)
+    assert.ok(!/(^|\/)\.\.?(\/|$)/.test(p.pathname) && !/\/\//.test(p.pathname), out)
+    assert.ok(p.hash === "" || /^#L[1-9][0-9]{0,6}$/.test(p.hash), out)
+  }
+  assert.ok(made > 1000, "the sweep must make links, or it checks nothing: " + made)
+}
+
 // The reading guide: what a plugin can do, what to look at first, what is often a false alarm.
 const strings = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "i18n", "en.json"), "utf8"))
 const fnd = (rule, severity, file, extra) => Object.assign({ rule, severity, file: file === undefined ? "a.js" : file, line: 1 }, extra || {})
@@ -101,9 +147,9 @@ for (const level of ["safe", "caution", "danger"]) assert.ok(strings["guide.verd
 for (const key of ["toggle", "hide", "note", "section.can", "section.first", "section.false", "cap.none"]) assert.ok(strings["guide." + key], key)
 
 // Nothing notable: no capabilities, nothing to look at, no false alarms.
-assert.deepStrictEqual(R.triage([]), { caps: [], first: [], falseAlarms: [] })
-assert.deepStrictEqual(R.triage([fnd("external-binary", "info"), fnd("network-url", "info", "manifest.json")]), { caps: [], first: [], falseAlarms: [] })
-assert.deepStrictEqual(R.triage(null), { caps: [], first: [], falseAlarms: [] })
+assert.deepStrictEqual(R.triage([]), { caps: [], first: [], falseAlarms: [], incomplete: false })
+assert.deepStrictEqual(R.triage([fnd("external-binary", "info"), fnd("network-url", "info", "manifest.json")]), { caps: [], first: [], falseAlarms: [], incomplete: false })
+assert.deepStrictEqual(R.triage(null), { caps: [], first: [], falseAlarms: [], incomplete: false })
 
 // Counts per capability; pipe-to-shell counts as both running and network.
 const counted = R.triage([fnd("network-api", "medium"), fnd("network-tool", "medium"), fnd("process-exec", "medium"), fnd("pipe-to-shell", "high")])
@@ -131,6 +177,19 @@ assert.deepStrictEqual(R.triage([fnd("sensitive-name", "medium", "Catalog.js")])
 assert.deepStrictEqual(R.triage([fnd("sensitive-name", "medium", "tests/a.js"), fnd("eval", "medium", "x.test.js", { demoted: true })]).falseAlarms, ["tests", "names"])
 for (const yes of ["test/a.js", "tests/unit/a.js", "src/__tests__/a.js", "model.test.js", "a_test.py", "test_a.py", "x.spec.ts"]) assert.ok(R.isTestPath(yes), yes)
 for (const no of ["Service.qml", "latest/a.js", "contest.js", "attest.py", "testing.js", ""]) assert.ok(!R.isTestPath(no), no)
+
+// An incomplete scan (0.1.7: unread, truncated or special files) is said so in the guide, leads among the medium findings,
+// and is never turned into "nothing notable".
+assert.ok(strings["guide.incomplete"] && /not read/.test(strings["guide.incomplete"]))
+const unread = R.triage([fnd("incomplete", "medium", "big.bin"), fnd("network-api", "medium", "Service.qml")])
+assert.strictEqual(unread.incomplete, true)
+assert.deepStrictEqual(unread.first.map(f => f.rule), ["incomplete", "network-api"])
+assert.strictEqual(R.triage([fnd("incomplete", "medium", "big.bin")]).caps.length, 0)
+assert.strictEqual(R.triage([fnd("incomplete", "medium", "big.bin")]).incomplete, true)
+assert.strictEqual(R.triage([fnd("network-api", "medium")]).incomplete, false)
+// A high finding still comes before an incomplete one, and an info finding of the same name does not count.
+assert.deepStrictEqual(R.triage([fnd("incomplete", "medium"), fnd("eval", "high")]).first.map(f => f.rule), ["eval", "incomplete"])
+assert.strictEqual(R.triage([fnd("incomplete", "info")]).incomplete, false)
 
 // The guide never promises safety: no explanation says a plugin is safe without saying it is no guarantee.
 assert.ok(/not a guarantee/.test(strings["guide.verdict.safe"]))

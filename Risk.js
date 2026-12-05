@@ -244,8 +244,11 @@ function sourceLink(url, sha, file, line) {
     if (parts[j] === "" || parts[j] === "." || parts[j] === ".." || /[\u0000-\u001f\u007f]/.test(parts[j])) return ""
   var encoded = parts.map(encodeURIComponent).join("/")
   var blob = kind === "github" ? "/blob/" : (kind === "gitlab" ? "/-/blob/" : "/src/commit/")
-  var number = Math.floor(Number(line))
-  return base + blob + commit + "/" + encoded + (number > 0 ? "#L" + number : "")
+  // A line number is a plain whole number in a sane range; anything else (NaN, Infinity, 1e21, a string
+  // with a suffix) gives a link to the file without a line, never a malformed fragment.
+  var number = typeof line === "number" || (typeof line === "string" && /^[0-9]{1,7}$/.test(line)) ? Math.floor(Number(line)) : 0
+  var anchor = number >= 1 && number <= 9999999 ? "#L" + number : ""
+  return base + blob + commit + "/" + encoded + anchor
 }
 
 // ------------------------------------------------------------ reading guide
@@ -271,7 +274,7 @@ var CAPABILITIES = [
 // Which finding to look at first when a scan has many: the ones that change
 // what the plugin is allowed to do come before the ones that describe it.
 var LOOK_FIRST = [
-  "privilege-escalation", "pipe-to-shell", "base64-exec", "raw-socket", "persistence", "sensitive-path",
+  "incomplete", "privilege-escalation", "pipe-to-shell", "base64-exec", "raw-socket", "persistence", "sensitive-path",
   "eval", "shell-c-vars", "write-outside", "dynamic-qml", "opaque-binary", "obfuscation", "symlink", "submodule",
   "network-tool", "network-api", "process-exec", "shell-c", "path-outside", "file-write", "network-url", "insecure-transport"
 ]
@@ -286,10 +289,12 @@ function triage(findings) {
   var live = []
   var testScaffolding = false
   var names = false
+  var incomplete = false
   for (var i = 0; i < list.length; i++) {
     var f = list[i]
     if (!f || f.severity === "info") continue
     if (f.rule === "sensitive-name") names = true
+    if (f.rule === "incomplete") incomplete = true
     if (f.demoted === true || isTestPath(f.file)) testScaffolding = true
     if (f.demoted === true) continue
     live.push(f)
@@ -326,6 +331,6 @@ function triage(findings) {
   var falseAlarms = []
   if (testScaffolding) falseAlarms.push("tests")
   if (names) falseAlarms.push("names")
-  return { caps: caps, first: first, falseAlarms: falseAlarms }
+  return { caps: caps, first: first, falseAlarms: falseAlarms, incomplete: incomplete }
 }
 

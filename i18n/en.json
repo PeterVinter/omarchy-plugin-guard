@@ -152,6 +152,9 @@
   "rule.truncated.what": "A file was too large, so only the first part of it was scanned.",
   "rule.truncated.ok": "Data, a bundled font or a generated file.",
   "rule.truncated.check": "Open the file and look at the part that was skipped, or skip the plugin if you cannot.",
+  "rule.incomplete.what": "Part of the plugin was not read: a file was too large, could not be opened, or is not a regular file. The scan does not cover it, and an incomplete scan is never called Safe.",
+  "rule.incomplete.ok": "A large data file, a font or an image, or a special entry such as a pipe that holds no code.",
+  "rule.incomplete.check": "Open the named file in the repository. If it is code, read it yourself: the part that was not read is where nothing was checked.",
   "explain.toggle": "What is this?",
   "explain.hide": "Hide explanation",
   "explain.what": "What it means",
@@ -181,5 +184,6 @@
   "guide.cap.none": "Nothing notable: no network use, no programs started and no writes outside its folder were found.",
   "guide.fa.tests": "Findings in test folders (test/, tests/, *.test.js) are usually scaffolding that the plugin does not run. Check that nothing in the plugin loads them.",
   "guide.fa.names": "A finding that only names a password manager or a keyring, like a catalog entry, touches nothing by itself.",
+  "guide.incomplete": "This scan is incomplete: part of the code was not read, so the list above may be missing something. The findings named \"Scan is incomplete\" say which files.",
   "guide.note": "Plugin Guard reads patterns, not intent. When in doubt, read the line in the repository (View in repo) or ask the author."
 }
