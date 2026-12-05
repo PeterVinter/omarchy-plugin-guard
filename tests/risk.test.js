@@ -181,6 +181,8 @@ for (const no of ["Service.qml", "latest/a.js", "contest.js", "attest.py", "test
 // An incomplete scan (0.1.7: unread, truncated or special files) is said so in the guide, leads among the medium findings,
 // and is never turned into "nothing notable".
 assert.ok(strings["guide.incomplete"] && /not read/.test(strings["guide.incomplete"]))
+// The empty "high" group of an incomplete scan must not say "Nothing dangerous found".
+assert.ok(strings["group.none.high.incomplete"] && !/nothing/i.test(strings["group.none.high.incomplete"]))
 const unread = R.triage([fnd("incomplete", "medium", "big.bin"), fnd("network-api", "medium", "Service.qml")])
 assert.strictEqual(unread.incomplete, true)
 assert.deepStrictEqual(unread.first.map(f => f.rule), ["incomplete", "network-api"])

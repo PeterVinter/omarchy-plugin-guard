@@ -70,6 +70,11 @@ Under each finding:
 |---|---|
 | ![The reading guide](docs/screenshots/12-guide-ristretto.png) | ![A finding explained](docs/screenshots/11-explain-ristretto.png) |
 
+An incomplete scan (a file over the size limit, here `data/catalog.js`) is never Safe, and the guide says so; the
+empty "high" group reads "No high-risk pattern in what was read" instead of "Nothing dangerous found":
+
+![An incomplete scan](docs/screenshots/13-incomplete-ristretto.png)
+
 ## Install
 
 ```bash

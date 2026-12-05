@@ -33,6 +33,7 @@
   "group.medium": "Review",
   "group.info": "Information",
   "group.none.high": "Nothing dangerous found",
+  "group.none.high.incomplete": "No high-risk pattern in what was read",
   "group.none.medium": "Nothing to review",
   "group.diff": "Changes since the commit you entered",
   "new": "New",

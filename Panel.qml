@@ -775,9 +775,11 @@ Panel {
 
           Group {
             visible: root.view === "result"
-            title: root.counts.high > 0 ? strings.t("group.high") : strings.t("group.none.high")
+            // An incomplete scan does not claim a clean result: it says what it covers.
+            title: root.counts.high > 0 ? strings.t("group.high")
+                 : (root.guide.incomplete ? strings.t("group.none.high.incomplete") : strings.t("group.none.high"))
             count: root.counts.high
-            tint: root.counts.high > 0 ? root.dangerColor : root.safeColor
+            tint: root.counts.high > 0 ? root.dangerColor : (root.guide.incomplete ? root.cautionColor : root.safeColor)
             expanded: root.openHigh && root.counts.high > 0
             onToggled: root.openHigh = !root.openHigh
             body: Component { FindingList { severity: "high"; tint: root.dangerColor } }
