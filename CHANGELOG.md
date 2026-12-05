@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.8
+
+Fixes the Medium finding from the review of 0.1.7 (`Panel.qml`, `scanner.py`).
+
+- **Class: a secret never travels where others can read it.** 0.1.7 refused a URL with credentials inside the scanner, but the panel had already handed the raw URL to Python as an argument, readable by every local process in `/proc/<pid>/cmdline` and `ps`. The panel now sends the URL on the worker's standard input (`scan --url-stdin`, one line, read with a 10 second limit); no command line the panel starts contains a URL. A URL given both ways is refused. Only the first line is used.
+- **Refused early, and nothing is kept.** Before any process starts, the panel refuses a URL with credentials (any scheme, any case, percent-encoded user names, more than one `@`), a query or fragment, and spaces or control characters. For a URL that carried a secret the field is cleared and the error carries no URL. Refusals from the scanner never echo the URL, and the saved error record holds only the redacted form. The early check is for a quick answer; the scanner still decides again, and stdin is the protection.
+- The command line still accepts `plugin-guard scan <url>`, which puts the URL in your own shell's argument list: use `--url-stdin` (or an ssh URL with a key) for anything private. The same goes for `omarchy-shell peter.plugin-guard scan <url>`: the shell's own client sees that argument before Plugin Guard does.
+- Tests (6 Python, 7 node): the URL is read from stdin and scanned; twelve shapes of credential-bearing URL are refused, never echoed or saved, and no git command runs; a URL in both places is refused without echo; only the first line is used; an empty stdin is an error, not a hang; a real process takes the URL from stdin only. The node tests run the panel's own `urlProblem` and check that no command line in `Panel.qml` holds the URL. They test a feature 0.1.7 did not have, so they fail there by construction; they protect the new behavior from now on. The `Process.write` in `onStarted` was also run once in a stand-alone Quickshell with the real scanner.
+- No new capabilities: the panel's `Process` now has `stdinEnabled` and one `write`; nothing new is started, no new network access, no new dependencies.
+
 ## 0.1.7
 
 Fixes the three Medium findings from the review of 0.1.6, each as a class.

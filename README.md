@@ -99,6 +99,7 @@ runs. Middle-click clears the last result.
 plugin-guard scan https://github.com/user/plugin.git
 plugin-guard scan https://github.com/user/plugin.git --verified <sha>   # adds the diff
 plugin-guard scan <url> --json
+echo <url> | plugin-guard scan --url-stdin      # the URL on standard input, not in the process list
 plugin-guard install <scan-id>                  # the scanned HEAD, asks you to type yes
 plugin-guard install <scan-id> --commit <sha>   # the verified commit (the full SHA)
 plugin-guard install <scan-id> --commit <sha> --expect-id <id> [--expect-version <v>]
@@ -107,11 +108,18 @@ plugin-guard last                               # the last result again
 plugin-guard clean                              # delete the copies in /tmp
 ```
 
+The panel always sends the URL on standard input, so it never appears in the process list. An
+argument does (`plugin-guard scan <url>` shows it to every local process while it runs): use
+`--url-stdin` for anything private. A URL with a user name, password, token, query or fragment
+is refused in every case, before anything runs, and never printed or saved.
+
 `scan` exits 0 for safe and caution, 1 for danger and 2 when the scan failed. A command-line
 scan also updates the shield in the bar (`--no-save` skips that).
 
 **From other tools.** `omarchy-shell peter.plugin-guard scan <url>`,
-`scanVerified <url> <sha>`, `toggle`, `expand high|medium|info|diff|all|none`, `state`.
+`scanVerified <url> <sha>`, `toggle`, `expand high|medium|info|diff|all|none`, `state`. The URL
+is an argument of that command, which the shell's own client sees before Plugin Guard does; for
+a URL you would not want others to read, use the panel.
 
 After an install, enable the plugin yourself: `omarchy plugin enable <id>`.
 
