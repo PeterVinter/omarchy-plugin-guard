@@ -33,7 +33,7 @@ import sys
 import tempfile
 import time
 
-VERSION = "0.1.6"
+VERSION = "0.1.7"
 
 HIGH, MEDIUM, INFO = "high", "medium", "info"
 SEVERITY_ORDER = {HIGH: 0, MEDIUM: 1, INFO: 2}
@@ -214,6 +214,7 @@ RULE_TITLES = {
     "manifest": "Manifest declaration",
     "inventory": "File inventory",
     "truncated": "Large file only partly scanned",
+    "incomplete": "Scan is incomplete: part of the code was not read",
 }
 
 # rule -> rules on the same line that make it redundant
@@ -302,6 +303,9 @@ def clean_text(value, limit=MAX_SNIPPET):
 
 
 ALLOWED_SCHEMES = {"https", "http", "ssh", "git", "git+ssh", "ssh+git", "file"}
+SSH_SCHEMES = {"ssh", "git+ssh", "ssh+git"}
+CREDENTIALS_MESSAGE = ("The URL carries a user name, password or token. Plugin Guard never accepts credentials in a URL, because they would "
+                       "appear in the process list and in its saved scan records. Use a public URL, or an ssh URL with a key.")
 
 
 def validate_url(url):
@@ -310,6 +314,8 @@ def validate_url(url):
         raise GuardError("invalid-url", "Enter a git URL, for example https://github.com/user/plugin.git")
     if url != url.strip() or len(url) > 2000 or any(ch.isspace() or not ch.isprintable() for ch in url):
         raise GuardError("invalid-url", "The URL contains spaces or control characters")
+    if re.match(r"^[A-Za-z0-9][A-Za-z0-9+.-]*://", url) and re.search(r"[?#]", url):
+        raise GuardError("invalid-url", "The URL has a query or fragment, which can carry a token. Use the plain repository URL")
     if url.startswith("-"):
         raise GuardError("invalid-url", "The URL looks like a git option, not a repository")
     if re.match(r"^[A-Za-z0-9][A-Za-z0-9+.-]*::", url):
@@ -320,12 +326,26 @@ def validate_url(url):
             raise GuardError("invalid-url", f"'{scheme.group(1)}' is not a transport Omarchy clones from")
         if not scheme.group(2).strip("/"):
             raise GuardError("invalid-url", "The URL has no host or path")
+        authority = scheme.group(2).split("/", 1)[0]
+        if "@" in authority:
+            userinfo = authority.rsplit("@", 1)[0]
+            ssh_user = scheme.group(1).lower() in SSH_SCHEMES and userinfo and ":" not in userinfo and re.match(r"^[\w.-]+$", userinfo)
+            if not ssh_user:
+                raise GuardError("invalid-url", CREDENTIALS_MESSAGE)
         return
     if re.match(r"^[\w.-]+@[\w.-]+:[\w./~-]+$", url):  # scp-style ssh
         return
     if os.path.isdir(url):  # local repository
         return
     raise GuardError("invalid-url", "Not a git URL. Expected https://…, ssh://…, user@host:path or a local folder")
+
+
+def redact_url(url):
+    """The URL as it may be written to disk or shown after a failure: any
+    user name, password, query or fragment is cut out, whatever the URL is."""
+    text = clean_text(url, 300)
+    text = re.sub(r"^([A-Za-z0-9][A-Za-z0-9+.-]*://)[^/]*@", r"\1", text)
+    return re.split(r"[?#]", text, maxsplit=1)[0]
 
 
 def scan_id_for(url):
@@ -883,7 +903,12 @@ class Scan:
 
     def walk(self):
         files = []
-        for base, dirs, names in os.walk(self.root, followlinks=False):
+
+        def unreadable(error):
+            self.add(MEDIUM, "incomplete", clean_text(os.path.relpath(getattr(error, "filename", "") or self.root, self.root), 200), 0,
+                     "folder could not be listed, so its files were not scanned", (0, 0), detail="walk")
+
+        for base, dirs, names in os.walk(self.root, followlinks=False, onerror=unreadable):
             dirs[:] = sorted(d for d in dirs if d != ".git")
             for name in sorted(names):
                 files.append(os.path.join(base, name))
@@ -908,11 +933,14 @@ class Scan:
                 self.bump("symlink")
                 continue
             if not os.path.isfile(path):
+                if os.path.lexists(path):  # a socket, a pipe or a device: not a file, and not read
+                    self.add(MEDIUM, "incomplete", rel, 0, f"{rel}: not a regular file, so it was not scanned", (0, 0), detail="special")
                 continue
             try:
                 with open(path, "rb") as handle:
                     data = handle.read(MAX_FILE_BYTES + 1)
             except OSError:
+                self.add(MEDIUM, "incomplete", rel, 0, f"{rel}: could not be read, so it was not scanned", (0, 0), detail="unreadable")
                 continue
             kind = classify(rel, data)
             self.bump(kind)
@@ -928,7 +956,7 @@ class Scan:
                 continue
             if len(data) > MAX_FILE_BYTES:
                 data = data[:MAX_FILE_BYTES]
-                self.add(INFO, "truncated", rel, 0, f"only the first {MAX_FILE_BYTES // 1000} kB were scanned", (0, 0))
+                self.add(MEDIUM, "incomplete", rel, 0, f"{rel}: only the first {MAX_FILE_BYTES // 1000} kB were scanned; the rest was not read", (0, 0), detail="truncated")
             self.scan_text(rel, kind, data.decode("utf-8", "replace"))
         if total > MAX_FILES:
             self.add(MEDIUM, "obfuscation", "", 0, f"{total} files; only the first {MAX_FILES} were scanned", (0, 0), detail="too-many-files")
@@ -1173,7 +1201,7 @@ def diff_since(repo, sha, head, result):
     shown = [clean_text(line.replace("\t", "    "), 400) for line in lines[:MAX_DIFF_LINES]]
     code_files = [f["path"] for f in files if os.path.splitext(f["path"])[1].lower() not in DOC_EXT | ASSET_EXT]
     if head == full:
-        summary = "HEAD is the verified commit. Nothing has changed."
+        summary = "HEAD is the commit you entered. Nothing has changed."
     else:
         summary = (f"{commits} commit{'s' if commits != 1 else ''} since {full[:7]}: {len(files)} file{'s' if len(files) != 1 else ''} changed, "
                    f"+{insertions} −{deletions}. {len(code_files)} of them {'is' if len(code_files) == 1 else 'are'} code.")
@@ -1182,7 +1210,7 @@ def diff_since(repo, sha, head, result):
         else:
             summary += " The new lines add no high or medium findings."
         if not ancestor:
-            summary += " Warning: the verified commit is not an ancestor of HEAD, so history was rewritten."
+            summary += " Warning: the commit you entered is not an ancestor of HEAD, so history was rewritten."
         if cut:
             summary += (f" The change is too large to read in full: only the first {MAX_DIFF_BYTES // 1_000_000} MB of the diff"
                         " and the files listed so far were read, so the counts and the 'new' marks are incomplete.")
@@ -1200,7 +1228,7 @@ def do_scan(url, verified=""):
     validate_url(url)
     verified = (verified or "").strip()
     if verified and not re.match(r"^[0-9a-fA-F]{7,64}$", verified):
-        raise GuardError("invalid-sha", "The verified commit must be a hex SHA of 7 to 64 characters")
+        raise GuardError("invalid-sha", "The commit to compare with must be a hex SHA of 7 to 64 characters")
     scan_id = scan_id_for(url)
     with scan_lock(scan_id):
         return scan_locked(url, verified, scan_id)
@@ -1280,7 +1308,7 @@ def check_scan_current(meta, token, target, repo):
     if token and token != meta.get("token"):
         raise GuardError("scan-replaced", "This repository was scanned again after the result you are looking at. Scan it again before installing.")
     if target not in (meta["head"], meta.get("verified") or ""):
-        raise GuardError("not-scanned", "Only the scanned HEAD or the verified commit of this scan can be installed")
+        raise GuardError("not-scanned", "Only the scanned HEAD or the commit entered for this scan can be installed")
     if git(["rev-parse", "HEAD"], cwd=repo)[1].strip() != meta["head"]:
         raise GuardError("tampered", "The scanned clone changed after the scan. Scan again.")
 
@@ -1364,7 +1392,11 @@ def do_install(scan_id, commit="", assume_yes=False, token="", expect_id=None, e
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
             raise GuardError("needs-confirmation", "Refusing to install without confirmation; pass --yes")
         print(f"Install {plugin_id} at commit {target[:12]} from {meta['url']}?")
-        print(f"Last scan verdict: {meta.get('verdict', '?').upper()}. Plugins run unsandboxed inside omarchy-shell.")
+        if target != meta["head"]:
+            print(f"Scan verdict {meta.get('verdict', '?').upper()} is for HEAD {meta['head'][:12]}; commit {target[:12]} was NOT scanned, only compared with HEAD.")
+        else:
+            print(f"Last scan verdict: {meta.get('verdict', '?').upper()}.")
+        print("Plugins run unsandboxed inside omarchy-shell.")
         if input("Type 'yes' to install: ").strip().lower() != "yes":
             raise GuardError("cancelled", "Cancelled, nothing was installed")
 
@@ -1447,7 +1479,7 @@ def print_report(result, color):
         if not diff["ok"]:
             print(paint(f"  DIFF: {diff['error']}", "31", color))
         else:
-            print(paint(f"  CHANGES SINCE VERIFIED COMMIT {diff['sha'][:12]}", "1", color))
+            print(paint(f"  CHANGES SINCE THE COMMIT YOU ENTERED {diff['sha'][:12]}", "1", color))
             print(f"  {diff['summary']}")
             for entry in diff["files"]:
                 print(f"    +{entry['added']:<5} -{entry['removed']:<5} {entry['path']}")
@@ -1464,7 +1496,7 @@ def print_report(result, color):
         print(f"  Scanned copy: {result['dir']}")
         print(f"  Install this exact commit:  plugin-guard install {result['id']}")
         if result.get("verified") and result["verified"] != result["head"]:
-            print(f"  Install the verified commit: plugin-guard install {result['id']} --commit {result['verified'][:12]}")
+            print(f"  Install the commit you entered (not scanned, only compared): plugin-guard install {result['id']} --commit {result['verified'][:12]}")
     print()
 
 
@@ -1474,7 +1506,7 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("scan", help="clone a git URL into /tmp and scan it")
     p.add_argument("url")
-    p.add_argument("--verified", default="", metavar="SHA", help="commit the marketplace verified; shows what changed since")
+    p.add_argument("--verified", default="", metavar="SHA", help="a commit to compare HEAD with, for example the one the marketplace verified (not checked); shows what changed since")
     p.add_argument("--json", action="store_true")
     p.add_argument("--no-save", action="store_true", help="do not update the bar widget's last result")
     p = sub.add_parser("scan-dir", help="scan a local folder without cloning")
@@ -1502,7 +1534,7 @@ def main(argv=None):
                 result = do_scan(args.url, args.verified)
             except GuardError as error:
                 if not args.no_save:
-                    write_json_atomic(last_path, {"ok": False, "url": clean_text(args.url, 300), "scannedAt": int(time.time()),
+                    write_json_atomic(last_path, {"ok": False, "url": redact_url(args.url), "scannedAt": int(time.time()),
                                                   "error": {"code": error.code, "message": error.message}})
                 raise
             if not args.no_save:

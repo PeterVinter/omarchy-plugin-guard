@@ -803,5 +803,105 @@ git -C "$XDG_CONFIG_HOME/omarchy/plugins/fixture.bound" -c user.name=t -c user.e
         self.assertTrue(self.present("fixture.bound"))
 
 
+class UrlCredentials(unittest.TestCase):
+    """The 0.1.6 review: a URL with a user name, password or token must never reach git or a saved record."""
+
+    def test_rejects_credentials_in_every_form(self):
+        for bad in ("https://tok@github.com/a/b", "https://user:pass@github.com/a/b", "http://u:p@h/a", "git://u@h/a",
+                    "ssh://git:secret@h/a", "ssh://a@b@h/a", "file://u@h/a", "https://github.com/a/b?token=abc", "https://github.com/a/b#frag"):
+            with self.assertRaises(scanner.GuardError, msg=bad) as caught:
+                scanner.validate_url(bad)
+            self.assertNotIn(bad, caught.exception.message)  # the refusal never echoes the URL
+
+    def test_a_bare_ssh_user_is_not_a_credential(self):
+        for good in ("ssh://git@github.com/a/b", "git@github.com:a/b.git"):
+            scanner.validate_url(good)
+
+    def test_nothing_is_run_and_nothing_saved_for_a_url_with_credentials(self):
+        state = tempfile.mkdtemp()
+        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": state, "XDG_CACHE_HOME": state}), mock.patch.object(scanner, "git") as git:
+            with self.assertRaises(scanner.GuardError):
+                scanner.do_scan("https://user:hunter2@example.invalid/a/b.git")
+            git.assert_not_called()
+        for base, _, names in os.walk(state):
+            for name in names:
+                with open(os.path.join(base, name), errors="replace") as handle:
+                    self.assertNotIn("hunter2", handle.read())
+        shutil.rmtree(state)
+
+    def test_redaction_cuts_credentials_query_and_fragment(self):
+        self.assertEqual(scanner.redact_url("https://u:hunter2@h/a/b.git?t=1#x"), "https://h/a/b.git")
+        self.assertEqual(scanner.redact_url("git@github.com:a/b.git"), "git@github.com:a/b.git")
+
+
+class IncompleteScan(unittest.TestCase):
+    """The 0.1.6 review: code that was skipped or cut is never a Safe verdict."""
+
+    def make(self):
+        root = tempfile.mkdtemp()
+        with open(os.path.join(root, "manifest.json"), "w") as handle:
+            json.dump({"schemaVersion": 1, "id": "fixture.incomplete", "name": "x", "version": "1", "kinds": ["widget"],
+                       "entryPoints": {"widget": "Main.qml"}}, handle)
+        with open(os.path.join(root, "Main.qml"), "w") as handle:
+            handle.write("import QtQuick\nItem {}\n")
+        self.addCleanup(shutil.rmtree, root, True)
+        return root
+
+    def test_the_baseline_is_safe(self):
+        self.assertEqual(scanner.scan_tree(self.make())["verdict"], "safe")
+
+    def test_a_file_cut_at_the_size_limit_is_not_safe(self):
+        root = self.make()
+        with open(os.path.join(root, "big.js"), "w") as handle:
+            handle.write("// x\n" * (scanner.MAX_FILE_BYTES // 5) + "// end\n")
+        result = scanner.scan_tree(root)
+        self.assertNotEqual(result["verdict"], "safe")
+        self.assertIn("incomplete", rules(result, "medium"))
+
+    def test_an_unreadable_file_is_not_safe(self):
+        root = self.make()
+        path = os.path.join(root, "hidden.js")
+        with open(path, "w") as handle:
+            handle.write("Qt.quit()\n")
+        os.chmod(path, 0)
+        if os.access(path, os.R_OK):
+            self.skipTest("running as a user that can read everything")
+        result = scanner.scan_tree(root)
+        self.assertNotEqual(result["verdict"], "safe")
+        self.assertIn("incomplete", rules(result, "medium"))
+
+    def test_an_unlistable_folder_is_not_safe(self):
+        root = self.make()
+        folder = os.path.join(root, "sub")
+        os.mkdir(folder)
+        with open(os.path.join(folder, "a.js"), "w") as handle:
+            handle.write("x\n")
+        os.chmod(folder, 0)
+        self.addCleanup(os.chmod, folder, 0o700)
+        if os.access(folder, os.R_OK):
+            self.skipTest("running as a user that can read everything")
+        result = scanner.scan_tree(root)
+        self.assertNotEqual(result["verdict"], "safe")
+        self.assertIn("incomplete", rules(result, "medium"))
+
+    def test_a_fifo_is_not_safe(self):
+        root = self.make()
+        os.mkfifo(os.path.join(root, "pipe.js"))
+        result = scanner.scan_tree(root)
+        self.assertNotEqual(result["verdict"], "safe")
+        self.assertIn("incomplete", rules(result, "medium"))
+
+
+class ShownAgainstInstalled(unittest.TestCase):
+    """The 0.1.6 review: nothing may call a typed-in commit verified or apply HEAD's verdict to it."""
+
+    def test_no_text_claims_the_commit_was_verified(self):
+        with open(os.path.join(HERE, "..", "i18n", "en.json")) as handle:
+            strings = json.load(handle)
+        for key in ("install.verified", "install.verifiedNotScanned", "install.verifiedUnknown"):
+            self.assertNotIn("marketplace verified", strings[key], key)
+        self.assertIn("not scanned", strings["install.verifiedNotScanned"].lower())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
