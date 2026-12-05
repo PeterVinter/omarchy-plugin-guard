@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """python3 tests/test_scanner.py  (builds the fixtures in a temp folder itself)"""
+import contextlib
 import fcntl
 import importlib.util
 import io
@@ -832,6 +833,84 @@ class UrlCredentials(unittest.TestCase):
     def test_redaction_cuts_credentials_query_and_fragment(self):
         self.assertEqual(scanner.redact_url("https://u:hunter2@h/a/b.git?t=1#x"), "https://h/a/b.git")
         self.assertEqual(scanner.redact_url("git@github.com:a/b.git"), "git@github.com:a/b.git")
+
+
+class UrlOnStdin(unittest.TestCase):
+    """The 0.1.7 review: the panel handed the URL to Python as an argument, readable by every local
+    process before the scanner looked at it. The URL now arrives on standard input."""
+
+    SECRET = "hunter2"
+
+    def run_main(self, argv, stdin_text, state):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": state, "XDG_CACHE_HOME": state}), \
+                mock.patch.object(sys, "stdin", io.StringIO(stdin_text)), \
+                mock.patch.object(scanner.select, "select", lambda r, w, x, t=None: (r, [], [])), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = scanner.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_the_url_is_read_from_stdin_and_scanned(self):
+        state = tempfile.mkdtemp()
+        with mock.patch.object(scanner, "do_scan", return_value={"ok": True, "verdict": "safe"}) as do_scan:
+            self.run_main(["scan", "--url-stdin", "--json", "--no-save"], "https://github.com/a/b.git\n", state)
+        do_scan.assert_called_once_with("https://github.com/a/b.git", "")
+        shutil.rmtree(state)
+
+    def test_no_form_of_credentials_survives_anywhere(self):
+        # Every shape of a URL that carries a secret, over stdin: refused, never echoed, never saved,
+        # and no git command is run.
+        bad = [f"https://user:{self.SECRET}@h/a/b", f"https://{self.SECRET}@h/a/b", f"ssh://git:{self.SECRET}@h/a/b",
+               f"https://h/a/b?token={self.SECRET}", f"https://h/a/b#{self.SECRET}", f"git://{self.SECRET}@h/a",
+               f"https://us%40er:{self.SECRET}@h/a", f"HTTPS://u:{self.SECRET}@h/a", f"https://h/a b?t={self.SECRET}",
+               f"https://u:{self.SECRET}@h/a\tb", f"file://u:{self.SECRET}@h/a", f"ssh://a@b:{self.SECRET}@h/a"]
+        for url in bad:
+            state = tempfile.mkdtemp()
+            with mock.patch.object(scanner, "git") as git:
+                code, out, err = self.run_main(["scan", "--url-stdin", "--json"], url + "\n", state)
+                git.assert_not_called()
+            self.assertEqual(code, 2, msg=url)
+            self.assertNotIn(self.SECRET, out + err, msg=url)
+            for base, _, names in os.walk(state):
+                for name in names:
+                    with open(os.path.join(base, name), errors="replace") as handle:
+                        self.assertNotIn(self.SECRET, handle.read(), msg=f"{url} -> {name}")
+            shutil.rmtree(state)
+
+    def test_an_url_in_both_places_is_refused_without_echo(self):
+        state = tempfile.mkdtemp()
+        code, out, err = self.run_main(["scan", "--url-stdin", "--json", "--no-save", f"https://u:{self.SECRET}@h/a"], "https://h/a\n", state)
+        self.assertEqual(code, 2)
+        self.assertNotIn(self.SECRET, out + err)
+        shutil.rmtree(state)
+
+    def test_only_the_first_line_is_used(self):
+        state = tempfile.mkdtemp()
+        with mock.patch.object(scanner, "do_scan", return_value={"ok": True, "verdict": "safe"}) as do_scan:
+            self.run_main(["scan", "--url-stdin", "--json", "--no-save"], "https://h/a\nhttps://u:%s@h/b\n" % self.SECRET, state)
+        do_scan.assert_called_once_with("https://h/a", "")
+        shutil.rmtree(state)
+
+    def test_nothing_on_stdin_is_an_error_not_a_hang(self):
+        state = tempfile.mkdtemp()
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": state}), mock.patch.object(scanner.select, "select", lambda r, w, x, t=None: ([], [], [])), \
+                contextlib.redirect_stdout(out):
+            code = scanner.main(["scan", "--url-stdin", "--json", "--no-save"])
+        self.assertEqual(code, 2)
+        self.assertIn("invalid-url", out.getvalue())
+        shutil.rmtree(state)
+
+    def test_a_real_process_takes_the_url_from_stdin_only(self):
+        # The process the panel starts: its command line must not hold the URL, and a refused URL is not echoed.
+        state = tempfile.mkdtemp()
+        env = dict(os.environ, XDG_STATE_HOME=state, XDG_CACHE_HOME=state)
+        done = subprocess.run([sys.executable, "-I", os.path.join(HERE, "..", "scanner.py"), "scan", "--json", "--url-stdin"],
+                              input=f"https://u:{self.SECRET}@h/a\n", capture_output=True, text=True, env=env, timeout=30)
+        self.assertEqual(done.returncode, 2)
+        self.assertNotIn(self.SECRET, done.stdout + done.stderr)
+        self.assertIn("credentials", json.loads(done.stdout)["error"]["message"])
+        shutil.rmtree(state)
 
 
 class IncompleteScan(unittest.TestCase):

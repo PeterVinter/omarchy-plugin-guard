@@ -6,6 +6,7 @@ files as text. Nothing from the repository is ever executed, imported or
 loaded. The only network access is `git clone` / `git fetch`.
 
     scanner.py scan <git-url> [--verified SHA] [--json]
+    scanner.py scan --url-stdin [--verified SHA] [--json]     (the URL on one line of standard input)
     scanner.py scan-dir <folder> [--json]
     scanner.py install <scan-id> [--commit SHA] [--token TOKEN] [--expect-id ID] [--expect-version V] [--yes] [--json]
     scanner.py last [--json]
@@ -33,7 +34,7 @@ import sys
 import tempfile
 import time
 
-VERSION = "0.1.7"
+VERSION = "0.1.8"
 
 HIGH, MEDIUM, INFO = "high", "medium", "info"
 SEVERITY_ORDER = {HIGH: 0, MEDIUM: 1, INFO: 2}
@@ -338,6 +339,21 @@ def validate_url(url):
     if os.path.isdir(url):  # local repository
         return
     raise GuardError("invalid-url", "Not a git URL. Expected https://…, ssh://…, user@host:path or a local folder")
+
+
+def read_url_from_stdin(timeout=10):
+    """The URL for `scan --url-stdin`: one line of standard input, so it never
+    appears in this process's argument list (readable by every local process in
+    /proc/<pid>/cmdline and `ps`). Only the line break is removed: anything else
+    around the URL is left for validate_url to refuse."""
+    try:
+        ready, _, _ = select.select([sys.stdin], [], [], timeout)
+    except (OSError, ValueError):
+        ready = []
+    if not ready:
+        raise GuardError("invalid-url", "No URL arrived on standard input")
+    line = sys.stdin.readline(2002)
+    return line.rstrip("\r\n")
 
 
 def redact_url(url):
@@ -1505,7 +1521,8 @@ def main(argv=None):
     parser.add_argument("--version", action="version", version=VERSION)
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("scan", help="clone a git URL into /tmp and scan it")
-    p.add_argument("url")
+    p.add_argument("url", nargs="?", default=None, help="the git URL; prefer --url-stdin: an argument is visible to every local process")
+    p.add_argument("--url-stdin", action="store_true", help="read the URL from one line of standard input instead of an argument")
     p.add_argument("--verified", default="", metavar="SHA", help="a commit to compare HEAD with, for example the one the marketplace verified (not checked); shows what changed since")
     p.add_argument("--json", action="store_true")
     p.add_argument("--no-save", action="store_true", help="do not update the bar widget's last result")
@@ -1530,11 +1547,18 @@ def main(argv=None):
 
     try:
         if args.command == "scan":
+            url = ""
             try:
-                result = do_scan(args.url, args.verified)
+                if args.url_stdin:
+                    if args.url is not None:
+                        raise GuardError("invalid-url", "Give the URL as an argument or on standard input, not both")
+                    url = read_url_from_stdin()
+                elif args.url is not None:
+                    url = args.url
+                result = do_scan(url, args.verified)
             except GuardError as error:
                 if not args.no_save:
-                    write_json_atomic(last_path, {"ok": False, "url": redact_url(args.url), "scannedAt": int(time.time()),
+                    write_json_atomic(last_path, {"ok": False, "url": redact_url(url), "scannedAt": int(time.time()),
                                                   "error": {"code": error.code, "message": error.message}})
                 raise
             if not args.no_save:

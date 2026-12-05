@@ -32,6 +32,8 @@ Panel {
   property string phase: "idle"        // idle | scanning | installing
   property string stage: ""
   property string urlText: ""
+  // What the next worker is sent on its standard input, once it has started.
+  property string pendingInput: ""
   property string shaText: ""
   property string confirming: ""       // "" | "head" | "verified"
   // What the question on screen is about, fixed when it was asked: the exact
@@ -209,19 +211,46 @@ Panel {
     }
   }
 
+  // Why a URL cannot be scanned, judged before anything is started ("" if it
+  // can). This is only the early, friendly refusal: the scanner decides again,
+  // and the URL never goes through an argument list either way (see startScan).
+  function urlProblem(url) {
+    if (url === "") return "error.emptyUrl"
+    if (/[\s\u0000-\u001f\u007f]/.test(url)) return "error.badChars"
+    var m = /^([A-Za-z0-9][A-Za-z0-9+.-]*):\/\/([^\/?#]*)([\s\S]*)$/.exec(url)
+    if (m) {
+      var authority = m[2]
+      if (/[?#]/.test(url)) return "error.queryUrl"
+      var at = authority.lastIndexOf("@")
+      if (at >= 0) {
+        var userinfo = authority.substring(0, at)
+        var sshScheme = /^(ssh|git\+ssh|ssh\+git)$/i.test(m[1])
+        if (!(sshScheme && /^[\w.-]+$/.test(userinfo))) return "error.credentials"
+      }
+    }
+    return ""
+  }
+
   function startScan() {
     if (busy) return
     var url = urlText.trim()
     var sha = shaText.trim()
     confirming = ""
     installError = ""
-    if (url === "") {
-      result = { ok: false, url: "", scannedAt: 0, error: { code: "invalid-url", message: strings.t("error.emptyUrl") } }
+    var problem = urlProblem(url)
+    if (problem !== "") {
+      // Neither the result nor the field keeps what was typed: a URL that is
+      // refused for carrying a secret must not linger on screen or in a record.
+      if (problem === "error.credentials" || problem === "error.queryUrl") urlText = ""
+      result = { ok: false, url: "", scannedAt: 0, error: { code: "invalid-url", message: strings.t(problem) } }
       return
     }
-    var command = ["python3", "-I", scannerPath, "scan", "--json"]
+    // The URL goes to the scanner on its standard input, never as an argument:
+    // an argument is readable by every local process in /proc/<pid>/cmdline
+    // before the scanner has looked at it.
+    var command = ["python3", "-I", scannerPath, "scan", "--json", "--url-stdin"]
     if (sha !== "") command.push("--verified", sha)
-    command.push("--", url)
+    pendingInput = url + "\n"
     stage = "cloning"
     phase = "scanning"
     worker.command = command
@@ -276,6 +305,14 @@ Panel {
 
   Process {
     id: worker
+    stdinEnabled: true
+    onStarted: {
+      // The line the scanner is waiting for (only a scan sets one).
+      if (root.pendingInput !== "") {
+        worker.write(root.pendingInput)
+        root.pendingInput = ""
+      }
+    }
     stdout: StdioCollector { id: workerOut }
     stderr: SplitParser {
       onRead: function(line) {
@@ -283,6 +320,7 @@ Panel {
       }
     }
     onExited: function(code) {
+      root.pendingInput = ""
       var wasInstall = root.phase === "installing"
       root.phase = "idle"
       root.stage = ""
