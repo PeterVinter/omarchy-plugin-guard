@@ -52,6 +52,7 @@ Panel {
   property bool openMedium: false
   property bool openInfo: false
   property bool openDiff: false
+  property bool guideOpen: false       // the "How do I read this?" guide
 
   readonly property string view: phase === "scanning" ? "scanning"
     : (!result ? "empty" : (result.ok ? "result" : "error"))
@@ -99,6 +100,49 @@ Panel {
   readonly property color cautionColor: Risk.levelColor(themeColors, "caution", urgentHex, panelBgHex, hex(fg), 3)
   readonly property color dangerColor: Risk.levelColor(themeColors, "danger", urgentHex, panelBgHex, hex(fg), 3)
   readonly property color infoColor: Risk.readable(hex(accent), panelBgHex, hex(fg), 3)
+
+  readonly property var guide: view === "result" ? Risk.triage(result.findings) : ({ caps: [], first: [], falseAlarms: [], incomplete: false })
+
+  // Scrolls the result list just far enough to show an item that was unfolded
+  // (a finding's explanation): nothing moves when it is already in view. An
+  // item taller than the list is aligned to its top. The unfolded height only
+  // exists after the next layout pass, so the request waits a moment.
+  property var scrollTarget: null
+  property Item resultFlick: null     // the result list, set by the Flickable itself
+  function scrollIntoView(item) {
+    scrollTarget = item
+    scrollTimer.restart()
+  }
+  function revealScrollTarget() {
+    var item = scrollTarget
+    scrollTarget = null
+    if (!item || !item.visible || item.height <= 0 || !resultFlick || !resultFlick.interactive) return
+    var pad = Style.space(10)
+    var top = item.mapToItem(resultFlick.contentItem, 0, 0).y
+    var bottom = top + item.height
+    var viewTop = resultFlick.contentY
+    var viewBottom = viewTop + resultFlick.height
+    if (top >= viewTop && bottom <= viewBottom) return
+    var wanted = top < viewTop ? top - pad : Math.min(bottom + pad - resultFlick.height, top - pad)
+    var limit = Math.max(0, resultFlick.contentHeight - resultFlick.height)
+    scrollAnimation.stop()
+    scrollAnimation.to = Math.max(0, Math.min(limit, wanted))
+    scrollAnimation.start()
+  }
+
+  Timer {
+    id: scrollTimer
+    interval: 40
+    onTriggered: root.revealScrollTarget()
+  }
+
+  NumberAnimation {
+    id: scrollAnimation
+    target: root.resultFlick
+    property: "contentY"
+    duration: Style.duration(180)
+    easing.type: Easing.OutCubic
+  }
 
   function tone(level) {
     if (level === "danger" || level === "high") return dangerColor
@@ -205,6 +249,7 @@ Panel {
       openHigh = c.high > 0
       openMedium = c.high === 0 && c.medium > 0
       openInfo = false
+      guideOpen = false
       openDiff = !!(parsed && parsed.ok && parsed.diff && parsed.diff.ok && !parsed.diff.identical)
       if (parsed && parsed.url && urlText === "") urlText = String(parsed.url)
       if (parsed && parsed.ok && parsed.verified && shaText === "") shaText = String(parsed.verified)
@@ -620,6 +665,7 @@ Panel {
 
       Flickable {
         id: flick
+        Component.onCompleted: root.resultFlick = flick
         anchors.top: header.bottom
         anchors.topMargin: body.gap
         anchors.left: parent.left
@@ -716,11 +762,24 @@ Panel {
             }
           }
 
+          LinkText {
+            visible: root.view === "result"
+            text: root.guideOpen ? strings.t("guide.hide") : strings.t("guide.toggle")
+            onActivated: root.guideOpen = !root.guideOpen
+          }
+
+          ReadingGuide {
+            visible: root.view === "result" && root.guideOpen
+            width: parent.width
+          }
+
           Group {
             visible: root.view === "result"
-            title: root.counts.high > 0 ? strings.t("group.high") : strings.t("group.none.high")
+            // An incomplete scan does not claim a clean result: it says what it covers.
+            title: root.counts.high > 0 ? strings.t("group.high")
+                 : (root.guide.incomplete ? strings.t("group.none.high.incomplete") : strings.t("group.none.high"))
             count: root.counts.high
-            tint: root.counts.high > 0 ? root.dangerColor : root.safeColor
+            tint: root.counts.high > 0 ? root.dangerColor : (root.guide.incomplete ? root.cautionColor : root.safeColor)
             expanded: root.openHigh && root.counts.high > 0
             onToggled: root.openHigh = !root.openHigh
             body: Component { FindingList { severity: "high"; tint: root.dangerColor } }
@@ -1170,6 +1229,13 @@ Panel {
     property color tint: root.fg
     readonly property var parts: Risk.snippetParts(finding.snippet, finding.matchStart, finding.matchEnd)
     readonly property string where: String(finding.file || "") + (finding.line ? ":" + finding.line : "")
+    // The explanation for this rule, and a link to the line at the scanned
+    // commit. Either is simply absent when it cannot be made with confidence.
+    property bool explaining: false
+    onExplainingChanged: if (explaining) root.scrollIntoView(explanation)
+    readonly property bool hasHelp: strings.t("rule." + String(finding.rule) + ".what", "") !== ""
+    readonly property string link: root.view === "result"
+      ? Risk.sourceLink(root.result.url, root.result.head, finding.file, finding.line) : ""
 
     spacing: Style.space(4)
     leftPadding: Style.space(10)
@@ -1265,6 +1331,265 @@ Panel {
           font.pixelSize: Style.font.bodySmall
         }
       }
+    }
+
+
+    Row {
+      visible: row.hasHelp || row.link !== ""
+      spacing: Style.space(16)
+
+      LinkText {
+        visible: row.hasHelp
+        text: row.explaining ? strings.t("explain.hide") : strings.t("explain.toggle")
+        onActivated: row.explaining = !row.explaining
+      }
+
+      LinkText {
+        visible: row.link !== ""
+        text: row.finding.file ? strings.t("open.repo") : strings.t("open.repoCommit")
+        tip: strings.t("open.tip")
+        onActivated: if (row.link !== "") Qt.openUrlExternally(row.link)
+      }
+    }
+
+    Rectangle {
+      id: explanation
+      visible: row.explaining && row.hasHelp
+      width: row.width - row.leftPadding - row.rightPadding
+      implicitHeight: explanationBody.implicitHeight + Style.space(20)
+      height: visible ? implicitHeight : 0
+      radius: Style.cornerRadius
+      color: Style.normalFillFor(root.fg, root.accent)
+
+      Rectangle {
+        width: Math.max(2, Style.space(2))
+        height: parent.height
+        color: root.infoColor
+        opacity: 0.8
+      }
+
+      Column {
+        id: explanationBody
+        x: Style.space(12)
+        y: Style.space(10)
+        width: parent.width - Style.space(24)
+        spacing: Style.space(8)
+
+        Repeater {
+          model: ["what", "ok", "check"]
+          Column {
+            required property string modelData
+            width: explanationBody.width
+            spacing: Style.space(2)
+
+            Text {
+              textFormat: Text.PlainText
+              text: strings.t("explain." + parent.modelData)
+              color: root.infoColor
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              font.bold: true
+              font.letterSpacing: 1
+              font.capitalization: Font.AllUppercase
+            }
+            Text {
+              textFormat: Text.PlainText
+              width: parent.width
+              wrapMode: Text.WordWrap
+              text: strings.t("rule." + String(row.finding.rule) + "." + parent.modelData, "")
+              color: root.fg
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+            }
+          }
+        }
+
+        Text {
+          visible: row.finding.demoted === true
+          textFormat: Text.PlainText
+          width: parent.width
+          wrapMode: Text.WordWrap
+          text: strings.t("explain.testFile")
+          color: root.dim
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.bodySmall
+        }
+
+        Text {
+          textFormat: Text.PlainText
+          width: parent.width
+          wrapMode: Text.WordWrap
+          text: strings.t("explain.note")
+          color: root.dim
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.bodySmall
+          font.italic: true
+        }
+      }
+    }
+  }
+
+  component GuideLabel: Text {
+    textFormat: Text.PlainText
+    color: root.infoColor
+    font.family: root.fontFamily
+    font.pixelSize: Style.font.caption
+    font.bold: true
+    font.letterSpacing: 1
+    font.capitalization: Font.AllUppercase
+  }
+
+  // A summary of the scan for someone who will not read all of it: what the
+  // plugin can do, the findings to look at first, and the usual false alarms.
+  component ReadingGuide: Rectangle {
+    id: guideBox
+    implicitHeight: guideBody.implicitHeight + Style.space(20)
+    height: visible ? implicitHeight : 0
+    radius: Style.cornerRadius
+    color: Style.normalFillFor(root.fg, root.accent)
+
+    Rectangle {
+      width: Math.max(2, Style.space(2))
+      height: parent.height
+      color: root.heroColor
+      opacity: 0.8
+    }
+
+    Column {
+      id: guideBody
+      x: Style.space(12)
+      y: Style.space(10)
+      width: parent.width - Style.space(24)
+      spacing: Style.space(10)
+
+      Text {
+        textFormat: Text.PlainText
+        width: parent.width
+        wrapMode: Text.WordWrap
+        text: strings.t("guide.verdict." + String(root.verdict), "")
+        color: root.fg
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+        lineHeight: 1.2
+      }
+
+      Column {
+        width: parent.width
+        spacing: Style.space(4)
+
+        GuideLabel { text: strings.t("guide.section.can") }
+
+        Repeater {
+          model: root.guide.caps
+          Text {
+            required property var modelData
+            textFormat: Text.PlainText
+            width: guideBody.width
+            wrapMode: Text.WordWrap
+            text: "•  " + strings.t("guide.cap." + String(modelData.key)) + "  ·  " + String(modelData.count)
+            color: root.fg
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.bodySmall
+          }
+        }
+
+        Text {
+          visible: root.guide.caps.length === 0 || root.guide.incomplete
+          textFormat: Text.PlainText
+          width: guideBody.width
+          wrapMode: Text.WordWrap
+          // An incomplete scan never says "nothing notable": it says what it did not read.
+          text: root.guide.incomplete ? strings.t("guide.incomplete") : strings.t("guide.cap.none")
+          color: root.fg
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.bodySmall
+        }
+      }
+
+      Column {
+        visible: root.guide.first.length > 0
+        width: parent.width
+        spacing: Style.space(8)
+
+        GuideLabel { text: strings.t("guide.section.first") }
+
+        Repeater {
+          model: root.guide.first
+          FindingRow {
+            required property var modelData
+            width: guideBody.width
+            finding: modelData
+            tint: modelData.severity === "high" ? root.dangerColor : root.cautionColor
+          }
+        }
+      }
+
+      Column {
+        visible: root.guide.falseAlarms.length > 0
+        width: parent.width
+        spacing: Style.space(4)
+
+        GuideLabel { text: strings.t("guide.section.false") }
+
+        Repeater {
+          model: root.guide.falseAlarms
+          Text {
+            required property string modelData
+            textFormat: Text.PlainText
+            width: guideBody.width
+            wrapMode: Text.WordWrap
+            text: strings.t("guide.fa." + modelData)
+            color: root.fg
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.bodySmall
+          }
+        }
+      }
+
+      Text {
+        textFormat: Text.PlainText
+        width: parent.width
+        wrapMode: Text.WordWrap
+        text: strings.t("guide.note")
+        color: root.dim
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+        font.italic: true
+      }
+    }
+  }
+
+  // A small text button: underlined on hover or focus, activated by click,
+  // Enter or Space.
+  component LinkText: Item {
+    id: link
+    property string text: ""
+    property string tip: ""
+    signal activated()
+
+    implicitWidth: linkLabel.implicitWidth
+    implicitHeight: linkLabel.implicitHeight + Style.space(4)
+    activeFocusOnTab: true
+    Keys.onReturnPressed: link.activated()
+    Keys.onEnterPressed: link.activated()
+    Keys.onSpacePressed: link.activated()
+
+    Text {
+      id: linkLabel
+      textFormat: Text.PlainText
+      text: link.text
+      color: root.infoColor
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.bodySmall
+      font.underline: linkMouse.containsMouse || link.activeFocus
+    }
+
+    MouseArea {
+      id: linkMouse
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: link.activated()
     }
   }
 

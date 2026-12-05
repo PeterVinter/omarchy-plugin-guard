@@ -210,3 +210,127 @@ function bySeverity(findings, severity) {
     if (list[i] && list[i].severity === severity) out.push(list[i])
   return out
 }
+
+// A link to a finding's line at the scanned commit, or "" when none can be made
+// with confidence. Only https links on the hosts below are produced, from the
+// scan's own URL and commit; the repository's file names are encoded, never
+// trusted. Local folders, other hosts, URLs with credentials and plain http give "".
+var LINK_HOSTS = { "github.com": "github", "gitlab.com": "gitlab", "codeberg.org": "gitea" }
+
+function sourceLink(url, sha, file, line) {
+  var text = String(url || "").trim()
+  var match = text.match(/^https:\/\/([A-Za-z0-9.-]+)\/(.+?)\/*$/)
+    || text.match(/^ssh:\/\/git@([A-Za-z0-9.-]+)\/(.+?)\/*$/)
+    || text.match(/^git@([A-Za-z0-9.-]+):(.+?)\/*$/)
+  if (!match) return ""
+  var host = match[1].toLowerCase()
+  var kind = LINK_HOSTS[host]
+  if (!kind) return ""
+  var segments = match[2].replace(/\.git$/, "").split("/")
+  if (segments.length < 2 || segments.length > (kind === "gitlab" ? 5 : 2)) return ""
+  for (var i = 0; i < segments.length; i++)
+    if (!/^[A-Za-z0-9._-]+$/.test(segments[i]) || segments[i] === "." || segments[i] === "..") return ""
+  var commit = String(sha || "")
+  if (!/^[0-9a-fA-F]{7,64}$/.test(commit)) return ""
+  commit = commit.toLowerCase()
+
+  var base = "https://" + host + "/" + segments.join("/")
+  var path = String(file || "")
+  var tree = kind === "github" ? "/tree/" : (kind === "gitlab" ? "/-/tree/" : "/src/commit/")
+  if (path === "") return base + tree + commit
+
+  var parts = path.split("/")
+  for (var j = 0; j < parts.length; j++)
+    if (parts[j] === "" || parts[j] === "." || parts[j] === ".." || /[\u0000-\u001f\u007f]/.test(parts[j])) return ""
+  var encoded = parts.map(encodeURIComponent).join("/")
+  var blob = kind === "github" ? "/blob/" : (kind === "gitlab" ? "/-/blob/" : "/src/commit/")
+  // A line number is a plain whole number in a sane range; anything else (NaN, Infinity, 1e21, a string
+  // with a suffix) gives a link to the file without a line, never a malformed fragment.
+  var number = typeof line === "number" || (typeof line === "string" && /^[0-9]{1,7}$/.test(line)) ? Math.floor(Number(line)) : 0
+  var anchor = number >= 1 && number <= 9999999 ? "#L" + number : ""
+  return base + blob + commit + "/" + encoded + anchor
+}
+
+// ------------------------------------------------------------ reading guide
+//
+// A plain summary of a scan for someone who is not going to read all of it:
+// what the plugin can do, which findings to look at first, and which findings
+// are often false alarms. Built from the findings alone; nothing here says a
+// plugin is safe.
+
+// Capability -> the rules that show it, most serious first. Info findings and
+// findings lowered for sitting in an unreferenced test file do not count.
+var CAPABILITIES = [
+  ["root", ["privilege-escalation"]],
+  ["secrets", ["sensitive-path"]],
+  ["hidden", ["base64-exec", "obfuscation", "opaque-binary", "dynamic-qml"]],
+  ["persist", ["persistence"]],
+  ["run", ["process-exec", "shell-c", "shell-c-vars", "eval", "pipe-to-shell"]],
+  ["network", ["network-api", "network-tool", "network-url", "raw-socket", "pipe-to-shell"]],
+  ["write", ["write-outside", "file-write"]],
+  ["read", ["path-outside"]]
+]
+
+// Which finding to look at first when a scan has many: the ones that change
+// what the plugin is allowed to do come before the ones that describe it.
+var LOOK_FIRST = [
+  "incomplete", "privilege-escalation", "pipe-to-shell", "base64-exec", "raw-socket", "persistence", "sensitive-path",
+  "eval", "shell-c-vars", "write-outside", "dynamic-qml", "opaque-binary", "obfuscation", "symlink", "submodule",
+  "network-tool", "network-api", "process-exec", "shell-c", "path-outside", "file-write", "network-url", "insecure-transport"
+]
+
+function isTestPath(file) {
+  var f = String(file || "").toLowerCase()
+  return /(^|\/)(tests?|__tests__|specs?)\//.test(f) || /[._-](test|spec)\.[\w.]+$/.test(f) || /(^|\/)test[_.-]/.test(f)
+}
+
+function triage(findings) {
+  var list = findings || []
+  var live = []
+  var testScaffolding = false
+  var names = false
+  var incomplete = false
+  for (var i = 0; i < list.length; i++) {
+    var f = list[i]
+    if (!f || f.severity === "info") continue
+    if (f.rule === "sensitive-name") names = true
+    if (f.rule === "incomplete") incomplete = true
+    if (f.demoted === true || isTestPath(f.file)) testScaffolding = true
+    if (f.demoted === true) continue
+    live.push(f)
+  }
+
+  var caps = []
+  for (var c = 0; c < CAPABILITIES.length; c++) {
+    var n = 0
+    for (var j = 0; j < live.length; j++)
+      if (CAPABILITIES[c][1].indexOf(live[j].rule) >= 0) n++
+    if (n > 0) caps.push({ key: CAPABILITIES[c][0], count: n })
+  }
+
+  function rank(finding) {
+    var at = LOOK_FIRST.indexOf(finding.rule)
+    return at < 0 ? LOOK_FIRST.length : at
+  }
+  var ordered = live.slice().sort(function(a, b) {
+    var sa = a.severity === "high" ? 0 : 1
+    var sb = b.severity === "high" ? 0 : 1
+    if (sa !== sb) return sa - sb
+    var ra = rank(a), rb = rank(b)
+    if (ra !== rb) return ra - rb
+    return (a.new === true ? 0 : 1) - (b.new === true ? 0 : 1)
+  })
+  var first = []
+  var seen = {}
+  for (var k = 0; k < ordered.length && first.length < 3; k++) {
+    if (seen[ordered[k].rule]) continue
+    seen[ordered[k].rule] = true
+    first.push(ordered[k])
+  }
+
+  var falseAlarms = []
+  if (testScaffolding) falseAlarms.push("tests")
+  if (names) falseAlarms.push("names")
+  return { caps: caps, first: first, falseAlarms: falseAlarms, incomplete: incomplete }
+}
+

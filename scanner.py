@@ -34,7 +34,7 @@ import sys
 import tempfile
 import time
 
-VERSION = "0.1.8"
+VERSION = "0.2.0"
 
 HIGH, MEDIUM, INFO = "high", "medium", "info"
 SEVERITY_ORDER = {HIGH: 0, MEDIUM: 1, INFO: 2}
@@ -1008,7 +1008,8 @@ class Scan:
         for finding in candidates:
             if finding["file"] not in referenced:
                 finding["severity"] = MEDIUM
-                finding["title"] = RULE_TITLES[finding["rule"]] + " (in a test file the plugin never references)"
+                finding["title"] = RULE_TITLES[finding["rule"]] + " (unused test file)"
+                finding["demoted"] = True
 
     def bump(self, kind):
         self.counts_by_kind[kind] = self.counts_by_kind.get(kind, 0) + 1
