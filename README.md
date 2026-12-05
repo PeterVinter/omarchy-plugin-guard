@@ -150,8 +150,11 @@ This is a pattern scan, not a sandbox and not a proof. "Safe" means nothing know
 - `eval` and writes outside the plugin's folder in a test file that nothing in the plugin refers to are reported as medium, not high. A file counts as referred to when its name or the path of a folder above it appears in the plugin's code (not in a comment), so a `tools/check.py` that runs `tests/` keeps them high. This is a heuristic: a reference built at run time (`"te" + "st/x.js"`) is not seen, so the verdict can be one level lower than the code deserves. Every other rule treats test files like any other file.
 - Ordinary plugins get medium findings. A weather widget does talk to the network. Read the
   list and decide.
-- The verified commit is trusted because you say so. It is diffed against HEAD, not scanned
-  on its own.
+- The commit you enter is trusted because you say so: Plugin Guard cannot check that the marketplace
+  verified it. It is diffed against HEAD, not scanned on its own, and the verdict shown is HEAD's.
+- A scan that could not read everything (a file cut at the size limit, an unreadable file or folder,
+  a pipe) is never Safe: it reports an `incomplete` finding.
+- URLs with a user name, password, token, query or fragment are refused.
 - Installing leaves `origin` pointing at the real repository, so a later
   `omarchy plugin update` moves the plugin to a commit nobody has scanned.
 - Fetching is bounded while it happens. Each git call that writes the repository runs in its own

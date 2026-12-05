@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.7
+
+Fixes the three Medium findings from the review of 0.1.6, each as a class.
+
+- **Class: what is shown against what is installed.** The commit you type in next to the URL is only a commit you chose to compare with: Plugin Guard cannot tell whether anyone verified it. Nothing calls it "verified" any more (the button, the confirmation, the stage texts, the diff heading and the command line say "the commit you entered"), and the confirmation says plainly that its verdict is for HEAD and that this commit was not scanned, only compared. The command line prompt does the same when the commit to install is not the scanned HEAD. The README already said the commit is trusted because you say so.
+- **Class: an incomplete scan is never Safe.** A file that could not be read, a folder that could not be listed, something that is not a regular file (a pipe, a socket) and a file cut at the size limit are now Medium findings (`incomplete`, "Scan is incomplete: part of the code was not read"), so the verdict is at least Caution. Truncation used to be an informational note, and unreadable files were skipped without a word. The existing limits (too many files, binaries, long lines, links) were already Medium.
+- **Class: secrets in a URL.** A URL with a user name, password or token (`https://token@host/...`, `user:pass@`), or with a query or fragment (`?token=...`), is refused before anything runs, so it never reaches git's argument list or a saved scan or install record, and the refusal does not repeat it. A bare user in an ssh URL (`ssh://git@host/...`, `git@host:path`) is not a credential and still works. A failed scan's record (`last.json`) also has any credentials, query and fragment cut out, whatever the URL was. Note that the panel and the shell pass the URL you typed to this program on its command line, so it is visible in the process list for the moment before it is refused; use a URL without credentials.
+- Tests (9 new): every credential form is refused and none is echoed, no git command runs and nothing is saved for such a URL, redaction; a cut file, an unreadable file, an unlistable folder and a pipe each give a Medium `incomplete` finding and a verdict other than Safe; no text calls the typed-in commit verified. Eight of the nine fail on 0.1.6.
+
 ## 0.1.6
 
 Fixes the Medium finding from the review of 0.1.5 (`scanner.py`, `Panel.qml`): the confirmation for "Install verified" named the plugin of HEAD while the installer read the older commit's manifest.
